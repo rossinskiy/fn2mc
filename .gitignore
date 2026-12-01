@@ -1,0 +1,9 @@
+.venv/
+.cache/
+output/
+videos/
+__pycache__/
+.pytest_cache/
+*.pyc
+/HANDOFF.md
+/tests/fixtures/

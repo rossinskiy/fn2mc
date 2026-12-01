@@ -1,0 +1,213 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from fn2mc.capture import PoseTrack, Detection, SubjectTracker, CORE, LEFT_RIGHT
+from fn2mc.editor import TimelineEditor
+from fn2mc.formats import animation_json, bridge, export, import_clip
+from fn2mc.reconstruct import estimate_roots, reconstruct_landmarks
+from fn2mc.retarget import endpoint, limb_frame, torso_frame, two_bone_ik
+from fn2mc.rig import (BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
+                       DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, euler_track, matrices, neutral_clip)
+
+
+def assert_rotations(actual, expected, error=1e-5):
+    distance = (Rotation.from_quat(actual).inv() * Rotation.from_quat(expected)).magnitude()
+    np.testing.assert_allclose(distance, 0, atol=error)
+
+
+def test_neutral_and_parent_relative_transform():
+    rig = neutral_clip()
+    origins, rotations, _ = matrices(*rig.sample(0))
+    np.testing.assert_allclose(origins, PIVOTS)
+    np.testing.assert_allclose(rotations, np.tile(np.eye(3), (len(BONES), 1, 1)))
+    parent = Rotation.from_euler("y", 70, degrees=True)
+    global_arm = limb_frame(LEFT, FORWARD, parent)
+    rig.rotations[1, BODY] = parent.as_quat()
+    rig.rotations[1, LEFT_ARM] = (parent.inv() * global_arm).as_quat()
+    origins, rotations, _ = matrices(*rig.sample(1))
+    np.testing.assert_allclose(rotations[LEFT_ARM] @ DOWN, LEFT, atol=1e-8)
+    np.testing.assert_allclose(origins[LEFT_ARM], PIVOTS[BODY] + parent.apply(PIVOTS[LEFT_ARM] - PIVOTS[BODY]))
+    np.testing.assert_allclose(torso_frame(LEFT, DOWN, parent).as_matrix(), np.eye(3))
+
+
+def test_unwrap_full_turn_and_quaternion_sign():
+    steps = np.deg2rad(np.arange(0, 361, 15))
+    quaternions = Rotation.from_euler("y", steps).as_quat()
+    quaternions[1::3] *= -1
+    euler = euler_track(quaternions)
+    np.testing.assert_allclose(euler[:, 1], steps, atol=1e-7)
+    np.testing.assert_allclose(euler[:, [0, 2]], 0, atol=1e-7)
+    assert_rotations(Rotation.from_euler("xyz", euler).as_quat(), quaternions)
+
+
+def test_two_bone_ik_keeps_segment_lengths_and_pole():
+    hip = np.array([0., 12., 0.])
+    goal = np.array([0., 21., 0.])
+    knee, ankle = two_bone_ik(hip, goal, np.array([0., 16., -5.]), 6, 6)
+    np.testing.assert_allclose(ankle, goal)
+    assert np.isclose(np.linalg.norm(knee - hip), 6)
+    assert np.isclose(np.linalg.norm(ankle - knee), 6)
+    assert knee[2] < 0
+    _, unreachable = two_bone_ik(hip, np.array([0., 44., 0.]), knee, 6, 6)
+    assert np.linalg.norm(unreachable - hip) < 12
+
+
+def test_src_invalid_pose_and_long_gap_are_marked():
+    t = np.arange(10) / 10
+    points = np.zeros((10, 33, 3))
+    conf = np.ones((10, 33))
+    points[3:8] = np.nan
+    conf[3:8] = 0
+    track = PoseTrack(t, points[:, :, :2], points, conf, np.tile(np.eye(3), (10, 1, 1)), np.zeros(10, bool), "CPU")
+    reconstructed, confidence, problems = reconstruct_landmarks(track, .5)
+    assert np.isfinite(reconstructed).all()
+    assert (confidence[3:8] == 0).all()
+    assert problems == ((.3, "Tracking gap: review held joints"),)
+    track.confidence[:] = 0
+    with pytest.raises(ValueError, match="too weak"):
+        reconstruct_landmarks(track, .5)
+
+
+def test_roots_are_fit_in_three_axes_and_camera_pan_can_be_removed():
+    rng = np.random.default_rng(15)
+    world = np.tile(rng.uniform(-.35, .35, size=(1, 33, 3)), (3, 1, 1))
+    camera_space = world + np.array([[0., 0., 3.], [.2, -.1, 3.4], [.3, -.25, 2.7]])[:, None, :]
+    image = .5 + .9 * camera_space[:, :, :2] / camera_space[:, :, 2, None]
+    image[1:, :, 0] += .1
+    transforms = np.tile(np.eye(3), (3, 1, 1))
+    transforms[1:, 0, 2] = -.1
+    conf = np.ones((3, 33))
+    track = PoseTrack(np.array([0., .2, .4]), image, world, conf, transforms, np.zeros(3, bool), "CPU")
+    inferred = estimate_roots(track, world, conf, 1., 0.)
+    np.testing.assert_allclose(inferred, [[0., 0., 0.], [.2, -.1, .4], [.3, -.25, -.3]], atol=.015)
+    wrong = estimate_roots(track, world, conf, 1., 0., stabilize=False)
+    assert abs(wrong[-1, 0] - inferred[-1, 0]) > .2
+
+
+def test_selected_person_and_side_labels_survive_swapped_detection_order():
+    world = np.zeros((33, 3))
+    world[CORE] = [[.25, -.45, 0], [-.25, -.45, 0], [.18, 0, 0], [-.18, 0, 0]]
+    image = world[:, :2] * .4 + [.26, .55]
+    chosen = Detection(image, world, np.ones(33))
+    distractor = Detection(image + [.48, 0], world, np.ones(33))
+    flipped = Detection(image[LEFT_RIGHT] + [.01, 0], world[LEFT_RIGHT], np.ones(33))
+    frame = np.zeros((160, 160, 3), dtype=np.uint8)
+    tracker = SubjectTracker((.26, .49))
+    assert tracker.select([distractor, chosen], frame) is chosen
+    saved = tracker.select([flipped, distractor], frame)
+    np.testing.assert_allclose(saved.world, world)
+    np.testing.assert_allclose(saved.image, image + [.01, 0])
+
+
+def test_tick_mapping_easing_and_loop_transition():
+    rig = neutral_clip()
+    rig.rotations[1, RIGHT_ARM] = Rotation.from_euler("z", 90, degrees=True).as_quat()
+    doc = animation_json(rig, "Calibration", step=3, speed=2, tolerance=0, loop=True, blend=.1)
+    data = doc["emote"]
+    assert not data["degrees"]
+    assert data["isLoop"]
+    assert data["returnTick"] == 1
+    assert [key["tick"] for key in data["moves"]] == [0, 3, 6, 9, 10, 11, 12]
+    assert data["endTick"] == 12
+    assert np.isclose(data["moves"][-3]["right_arm"]["roll"], np.pi / 2)
+    assert np.isclose(data["moves"][-1]["right_arm"]["roll"], 0)
+
+
+def test_editor_set_delete_trim_undo_and_redo():
+    editor = TimelineEditor(neutral_clip())
+    editor.insert(.5, HEAD, [0, 46, 0], 0)
+    assert_rotations(editor.clip.sample(.5)[0][HEAD], Rotation.from_euler("y", 46, degrees=True).as_quat())
+    editor.undo()
+    assert len(editor.clip.times) == 2
+    editor.redo()
+    editor.delete(.5, HEAD)
+    assert_rotations(editor.clip.sample(.5)[0][HEAD], [0, 0, 0, 1])
+    editor.undo()
+    editor.trim(.25, .75)
+    assert editor.clip.duration == .5
+    with pytest.raises(ValueError, match="boundaries"):
+        editor.delete(0, HEAD)
+
+
+def calibration(name):
+    times = np.linspace(0., 1., 21)
+    result = Clip(times, np.tile([0., 0., 0., 1.], (len(times), len(BONES), 1)),
+                  np.zeros((len(times), len(BONES), 3)), np.zeros((len(times), len(BONES))))
+    ramp = np.interp(times, [0, .2, .8, 1], [0, 0, 1, 1])
+    if name == "left-arm-forward":
+        result.rotations[:, LEFT_ARM] = Rotation.from_euler("x", -90*ramp, degrees=True).as_quat()
+    if name == "right-arm-side":
+        result.rotations[:, RIGHT_ARM] = Rotation.from_euler("z", 90*ramp, degrees=True).as_quat()
+    if name == "elbow":
+        result.bends[:, LEFT_ARM] = -np.pi/2*ramp
+    if name == "knee":
+        result.bends[:, RIGHT_LEG] = np.pi/2*ramp
+    if name == "head":
+        angle = np.interp(times, [0, .3, .7, 1], [0, -55, 55, 0])
+        result.rotations[:, HEAD] = Rotation.from_euler("y", angle, degrees=True).as_quat()
+    if name == "torso":
+        result.rotations[:, TORSO] = Rotation.from_euler("y", 40*ramp, degrees=True).as_quat()
+        result.bends[:, TORSO] = -.35*ramp
+    if name == "crouch":
+        result.positions[:, BODY, 1] = 4*ramp
+        for leg in (LEFT_LEG, RIGHT_LEG):
+            result.bends[:, leg] = np.pi/2*ramp
+            result.rotations[:, leg] = Rotation.from_euler("x", -45*ramp, degrees=True).as_quat()
+    if name == "jump":
+        result.positions[:, BODY, 1] = -7 * np.sin(np.pi*times)
+    if name == "turn":
+        result.rotations[:, BODY] = Rotation.from_euler("y", 360*times, degrees=True).as_quat()
+    return result
+
+
+CALIBRATIONS = ("left-arm-forward", "right-arm-side", "elbow", "knee", "head", "torso", "crouch", "jump", "turn")
+
+
+@pytest.mark.parametrize("name", CALIBRATIONS)
+def test_calibration_roundtrip_using_released_parser(name, tmp_path):
+    source = calibration(name)
+    for extension in (".json", ".emotecraft"):
+        target = tmp_path / f"{name}{extension}"
+        metadata = export(source, target, tolerance=.05)
+        assert set(metadata["bones"]) == set(BONES)
+        if extension == ".emotecraft":
+            assert target.read_bytes()[:5] == b"\x00\x00\x00\x08\x10"
+        back, meta = import_clip(target)
+        assert meta["ticks"] == 21
+        actual = back.resample(source.times)
+        assert_rotations(actual[0].reshape(-1, 4), source.rotations.reshape(-1, 4), .004)
+        np.testing.assert_allclose(actual[1], source.positions, atol=.02)
+        np.testing.assert_allclose(actual[2], source.bends, atol=.004)
+        if name == "left-arm-forward":
+            _, model, _ = matrices(*back.sample(.9))
+            np.testing.assert_allclose(model[LEFT_ARM] @ DOWN, FORWARD, atol=1e-5)
+        if name == "right-arm-side":
+            _, model, _ = matrices(*back.sample(.9))
+            np.testing.assert_allclose(model[RIGHT_ARM] @ DOWN, -LEFT, atol=1e-5)
+        if name in ("elbow", "knee"):
+            limb = LEFT_ARM if name == "elbow" else RIGHT_LEG
+            quaternion, _, bend, _ = back.sample(.9)
+            tip = endpoint(Rotation.from_quat(quaternion[limb]), bend[limb], (6, 6))
+            np.testing.assert_allclose(tip, DOWN * 6 + FORWARD * (6 if name == "elbow" else -6), atol=1e-5)
+
+
+def test_official_fixture():
+    fixture = Path(__file__).with_name("fixtures") / "reference.emotecraft"
+    if not fixture.is_file():
+        pytest.skip("Optional user-supplied compatibility fixture is not installed")
+    clip, metadata = import_clip(fixture)
+    assert set(metadata["bones"]) == set(BONES)
+    assert metadata["ticks"] == 95
+    assert clip.loop and clip.return_time > 0
+    assert not np.allclose(clip.bends, 0)
+    assert np.isfinite(clip.rotations).all()
+
+
+def test_rejects_invalid_json(tmp_path):
+    path = tmp_path / "broken.json"
+    path.write_text('{"version":3,"emote":{"endTick":4}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Official Emotecraft reader rejected"):
+        bridge("inspect", path)

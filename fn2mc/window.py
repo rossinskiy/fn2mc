@@ -361,7 +361,7 @@ class Window(QMainWindow):
         source = section(layout, "Pose capture")
         self.model = options(["Heavy", "Full", "Lite"])
         self.compute = options(["Auto", "CPU", "GPU"])
-        self.compute.setToolTip("GPU tries the MediaPipe delegate. If it is unavailable, capture continues on CPU.")
+        self.compute.setToolTip("GPU requires the verified WSL2 backend on Windows. Auto can fall back to CPU.")
         self.capture_fps = options(["Native", "15", "20", "30", "60"], "30")
         self.people = options(["1", "2", "3", "4"], "3")
         self.low_memory = check("Lower decode resolution", False)
@@ -842,8 +842,8 @@ class Window(QMainWindow):
         self.track_key, self.track, clip = data
         count = len(clip.warnings)
         self.install_clip(clip, float(self.track.times[0]), f"{clip.duration:.2f} s · {self.track.device} · {count} review markers")
-        notice = "GPU unavailable, used CPU. " if self.track.notice else ""
-        self.statusBar().showMessage(f"{notice}Motion reconstructed from {len(self.track.times)} source frames.")
+        notice = f"{self.track.notice} " if self.track.notice else ""
+        self.statusBar().showMessage(f"{notice}Motion reconstructed from {len(self.track.times)} frames · {self.track.device}")
 
     def install_clip(self, clip, source_origin, title):
         self.editor = TimelineEditor(clip)

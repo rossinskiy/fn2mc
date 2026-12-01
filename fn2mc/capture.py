@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
@@ -12,6 +13,8 @@ import cv2
 import numpy as np
 
 from .bootstrap import CACHE, MODELS, model_path
+from .gpu import READY, WSL_ACCELERATOR, WslPoseBackend
+from .pose import Detection, MediaPipeBackend
 from .video import frames
 
 NOSE, LEFT_EYE, RIGHT_EYE, LEFT_EAR, RIGHT_EAR = 0, 2, 5, 7, 8
@@ -31,13 +34,6 @@ class Cancelled(Exception):
     pass
 
 
-@dataclass(frozen=True)
-class Detection:
-    image: np.ndarray
-    world: np.ndarray
-    confidence: np.ndarray
-
-
 class PoseBackend(Protocol):
     device: str
 
@@ -45,44 +41,24 @@ class PoseBackend(Protocol):
     def close(self): ...
 
 
-class MediaPipeBackend:
-    def __init__(self, settings):
-        import mediapipe as mp
+def create_pose_backend(settings) -> PoseBackend:
+    model = model_path(settings.model)
+    if settings.device == "CPU" or (os.name == "nt" and settings.device == "Auto" and not READY.is_file()):
+        return MediaPipeBackend(model, settings.people)
+    try:
+        if os.name == "nt":
+            return WslPoseBackend(model, settings.people)
+        return MediaPipeBackend(model, settings.people, gpu=True)
+    except (RuntimeError, ValueError) as error:
+        if settings.device == "GPU":
+            raise
+        cpu = MediaPipeBackend(model, settings.people)
+        cpu.notice = f"GPU unavailable. Auto switched to CPU. {str(error).splitlines()[0]}"
+        return cpu
 
-        self.mp = mp
-        vision = mp.tasks.vision
-        base = mp.tasks.BaseOptions
-        model = model_path(settings.model)
-        self.device = "CPU"
-        self.notice = ""
-        if settings.device != "CPU":
-            try:
-                self.landmarker = self._open(vision, base, model, base.Delegate.GPU, settings.people)
-                self.device = "GPU"
-                return
-            except (RuntimeError, ValueError, NotImplementedError) as error:
-                self.notice = f"GPU delegate unavailable. Switched to CPU. {str(error).splitlines()[0]}"
-        self.landmarker = self._open(vision, base, model, base.Delegate.CPU, settings.people)
 
-    @staticmethod
-    def _open(vision, base, model, delegate, people):
-        return vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
-            base_options=base(model_asset_path=str(model), delegate=delegate),
-            running_mode=vision.RunningMode.VIDEO, num_poses=people,
-            min_pose_detection_confidence=.5, min_pose_presence_confidence=.5, min_tracking_confidence=.5,
-        ))
-
-    def detect(self, rgb, milliseconds):
-        image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb)
-        result = self.landmarker.detect_for_video(image, milliseconds)
-        return [Detection(np.array([(p.x, p.y) for p in points], dtype=np.float32),
-                          np.array([(p.x, p.y, p.z) for p in world], dtype=np.float32),
-                          np.array([min(p.visibility if p.visibility is not None else 0,
-                                        p.presence if p.presence is not None else 0) for p in points], dtype=np.float32))
-                for points, world in zip(result.pose_landmarks, result.pose_world_landmarks)]
-
-    def close(self):
-        self.landmarker.close()
+def expects_gpu(settings):
+    return settings.device == "GPU" or (settings.device == "Auto" and os.name == "nt" and READY.is_file())
 
 
 @dataclass(frozen=True)
@@ -262,24 +238,30 @@ def cache_key(info, start, end, settings):
     stamp = info.path.stat()
     identity = [str(info.path), stamp.st_size, stamp.st_mtime_ns, start, end,
                 asdict(settings), MODELS[settings.model], "mediapipe-0.10.32-background-v4"]
+    if expects_gpu(settings):
+        identity.append(WSL_ACCELERATOR if os.name == "nt" else "native-gpu-required")
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def capture(info, start, end, settings, progress=lambda *_: None, check_cancel=lambda: None,
-            backend_factory=MediaPipeBackend, use_cache=True):
+            backend_factory=create_pose_backend, use_cache=True):
     if not (0 <= start < end <= info.duration + 1e-6):
         raise ValueError("Choose a valid video trim range.")
-    use_cache = use_cache and backend_factory is MediaPipeBackend
+    use_cache = use_cache and backend_factory is create_pose_backend
+    gpu_expected = expects_gpu(settings)
     cache = CACHE / "poses" / (cache_key(info, start, end, settings) + ".npz")
     if use_cache and cache.is_file():
         try:
             with np.load(cache, allow_pickle=False) as data:
                 track = PoseTrack(data["times"], data["image"], data["world"], data["confidence"],
                                   data["camera"], data["cuts"], str(data["device"]), str(data["notice"]))
-            progress(.8, f"Pose cache · {track.device}")
-            return track
+            if not gpu_expected or track.device.startswith("GPU"):
+                progress(.8, f"Pose cache · {track.device}")
+                return track
         except (ValueError, OSError, KeyError):
             pass
+    if gpu_expected:
+        progress(0., "Starting GPU pose capture…")
     backend = backend_factory(settings)
     tracker = SubjectTracker(settings.anchor)
     camera = CameraTracker()
@@ -315,7 +297,7 @@ def capture(info, start, end, settings, progress=lambda *_: None, check_cancel=l
         raise ValueError("No usable body track. Select a visible subject and include at least two frames.")
     track = PoseTrack(np.array(times), np.asarray(images, dtype=np.float32), np.asarray(worlds, dtype=np.float32),
                       np.asarray(confidence, dtype=np.float32), np.asarray(transforms), np.array(cuts), backend.device, notice)
-    if use_cache:
+    if use_cache and (not gpu_expected or track.device.startswith("GPU")):
         cache.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=cache.parent, suffix=".npz", delete=False) as stream:
             temporary = stream.name

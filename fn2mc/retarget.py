@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 from .capture import (LEFT_EAR, RIGHT_EAR, LEFT_EYE, RIGHT_EYE, NOSE,
                       LA, RA, LH, RH, LK, RK, LS, RS, LE, RE, LW, RW,
                       LHEEL, RHEEL, LTOE, RTOE)
-from .reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks, unit
+from .reconstruct import MAX_INTERPOLATION_GAP, align_image_plane, estimate_roots, reconstruct_landmarks, unit
 from .rig import (BONES, BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                   PIVOTS, BEND_PIVOT, DOWN, LEFT, FORWARD, NEUTRAL, Clip)
 
@@ -105,46 +105,25 @@ def two_bone_ik(start, target, pole, first, second):
     return knee, start + line * distance
 
 
-def solve_limb(first, second, last, previous, rest, strength, sign, limit, dt, foot_forward=None):
-    upper = unit(second - first, previous.apply(DOWN))
-    lower = unit(last - second, upper)
-    bend = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))
-    swung = transport(previous, upper)
-    default = limb_frame(upper, rest.apply(BACK), swung)
-    swing = rotate_toward(swung, default, min(.12, dt * 3))
-    solution = limb_frame(upper, sign * lower, swing)
-    relative = (swing.inv() * solution).as_rotvec()
-    # Axial twist is underdetermined as the limb straightens.
-    certainty = np.clip((np.sin(bend) - .06) / .34, 0, 1) * strength
-    if foot_forward is not None:
-        foot = foot_forward - upper * np.dot(foot_forward, upper)
-        backwards = np.dot(unit(foot, rest.apply(FORWARD)), solution.apply(BACK))
-        certainty *= 1 - .8 * np.clip(backwards, 0, 1)
-    # Use the measured swing immediately. Update twist more conservatively because
-    # a noisy elbow or knee plane can otherwise rotate the visible cuboid a half-turn.
-    twist_limit = dt * (9 if sign < 0 else 7)
-    local_twist = np.clip(relative[1], -twist_limit, twist_limit)
-    orientation = swing * Rotation.from_rotvec(DOWN * local_twist * certainty)
-    return orientation, sign * min(bend, limit)
-
-
-def solve_arm(start, elbow, wrist, previous, chest, confidence, dt, smoothing, constraints):
-    upper = unit(elbow - start, previous.apply(DOWN))
-    lower = unit(wrist - elbow, upper)
-    aimed = smooth_rotation(previous, transport(previous, upper), smoothing, confidence, dt,
-                            14. if constraints else np.inf)
+def solve_limb(start, joint, end, previous, rest, upper_confidence, confidence,
+               dt, smoothing, sign, limit):
+    upper = unit(joint - start, previous.apply(DOWN))
+    lower = unit(end - joint, upper)
+    visible = np.clip((upper_confidence - .25) / .65, 0., 1.)
+    aimed = smooth_rotation(previous, transport(previous, upper), smoothing * (1 - .55 * visible),
+                            upper_confidence, dt)
     direction = aimed.apply(DOWN)
     bend = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))
-    relaxed = limb_frame(direction, chest.apply(BACK), aimed)
-    reference = rotate_toward(aimed, relaxed, min(.1, dt * 2.5))
-    measured = transport(limb_frame(upper, -lower, previous), direction)
-    twist = (reference.inv() * measured).as_rotvec()[1]
-    # Track upper arm swing separately from roll so a fast change in elbow
-    # plane does not hold the whole arm back. Roll is ambiguous when straight.
-    certainty = np.clip((np.sin(bend) - .08) / .32, 0., 1.) * confidence
-    twist = np.clip(twist, -dt*19, dt*19) * certainty
-    orientation = reference * Rotation.from_rotvec(DOWN * twist)
-    return orientation, -min(bend, np.deg2rad(150) if constraints else np.pi - .01)
+    # A bent limb exposes its hinge plane. Follow that plane quickly while
+    # keeping axial roll stable when it is straight or partly hidden.
+    plane = np.clip((np.sin(bend) - .07) / .40, 0., 1.)
+    reliable = np.clip((confidence - .30) / .60, 0., 1.)
+    relaxed = limb_frame(direction, rest.apply(BACK), aimed)
+    reference = rotate_toward(aimed, relaxed, min(.12, dt * 3) * (1 - plane * reliable))
+    observed = transport(limb_frame(upper, sign * lower, aimed), direction)
+    twist = (reference.inv() * observed).as_rotvec()[1]
+    weight = (1 - np.exp(-dt * (32 + 42 * reliable))) * plane * reliable
+    return reference * Rotation.from_rotvec(DOWN * twist * weight), sign * min(bend, limit)
 
 
 def endpoint(rotation, bend, lengths):
@@ -183,7 +162,8 @@ def observed_foot_clearance(track, aspect, stabilize):
         image = np.einsum("tij,tnj->tni", track.camera, homogeneous)[:, :, :2]
     shoes = [[LHEEL, LTOE], [RHEEL, RTOE]]
     sole_y = image[:, shoes, 1]
-    reliable = (track.confidence[:, shoes] > .60) & np.isfinite(sole_y)
+    in_frame = ((track.image[:, shoes] >= 0.) & (track.image[:, shoes] <= 1.)).all(axis=-1)
+    reliable = (track.confidence[:, shoes] > .60) & in_frame & np.isfinite(sole_y)
     lowest = np.where(reliable, sole_y, -np.inf).max(axis=(1, 2))
     both_visible = reliable.any(axis=2).all(axis=1)
     torso = (image[:, LS] + image[:, RS] - image[:, LH] - image[:, RH]) / 2
@@ -227,12 +207,17 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
     bends = np.zeros((count, len(BONES)))
     last = [Rotation.identity() for _ in BONES]
     last_bend = np.zeros(len(BONES))
+    last_upper_seen = np.full(len(BONES), -np.inf)
+    last_distal_seen = last_upper_seen.copy()
+    previous_chest = Rotation.identity()
     for index, points in enumerate(world):
         check_cancel()
         if track.cuts[index]:
             last = [Rotation.identity() for _ in BONES]
             last_bend[:] = 0
-        dt = times[index] - times[index - 1] if index and not track.cuts[index] else .1
+            last_upper_seen[:] = last_distal_seen[:] = -np.inf
+        continuous = index > 0 and not track.cuts[index]
+        dt = times[index] - times[index - 1] if continuous else .1
         p_left, p_right = points[LH], points[RH]
         s_left, s_right = points[LS], points[RS]
         pelvis, shoulders = (p_left + p_right) / 2, (s_left + s_right) / 2
@@ -265,6 +250,7 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
         root = smooth_rotation(last[BODY], root, settings.rotation_smoothing, conf[index, [LH, RH]].mean(), dt)
         chest = smooth_rotation(last[TORSO], chest, settings.rotation_smoothing, conf[index, [LS, RS]].mean(), dt)
         head = smooth_rotation(last[HEAD], head, settings.rotation_smoothing, face_conf, dt)
+        previous_root = last[BODY]
         last[BODY], last[TORSO], last[HEAD] = root, chest, head
         if settings.intensity != 1.:
             # Root yaw is preserved through complete spins, including the quaternion branch cut.
@@ -287,35 +273,40 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
             arm = bone in (LEFT_ARM, RIGHT_ARM)
             rest = chest if arm else root
             limit = np.deg2rad(150 if arm else 138) if settings.constraints else np.pi - .01
-            score = np.min(conf[index, [a, b, c]])
-            prior = last[bone] if index and not track.cuts[index] else rest
+            upper_score = np.min(conf[index, [a, b]])
+            score = min(upper_score, conf[index, c])
+            prior = last[bone] if continuous else rest
             start, joint, end = points[[a, b, c]]
-            foot_forward = None
-            if arm and settings.elbows and score > .45:
-                reach = np.linalg.norm(end - start)
-                source_length = np.linalg.norm(joint - start) + np.linalg.norm(end - joint)
-                if source_length > .1 and reach / source_length < .98:
-                    target = start + (end - start) * (10 / source_length)
-                    joint, end = two_bone_ik(start, target, joint, 4, 6)
-            if not arm and settings.constraints:
-                heel, toe = (LHEEL, LTOE) if bone == LEFT_LEG else (RHEEL, RTOE)
-                if min(conf[index, heel], conf[index, toe]) > .5:
-                    foot_forward = points[toe] - points[heel]
-            if arm and settings.elbows:
-                orientation, bend = solve_arm(start, joint, end, prior, rest, score, dt,
-                                              settings.rotation_smoothing, settings.constraints)
-            else:
-                orientation, bend = solve_limb(start, joint, end, prior, rest, score, -1 if arm else 1,
-                                                limit, dt, foot_forward)
+            # Preserve the upper and lower segment directions. Fitting the
+            # wrist to the Minecraft arm's 4:6 ratio would move the elbow.
+            orientation, bend = solve_limb(start, joint, end, prior, rest, upper_score, score, dt,
+                                           settings.rotation_smoothing, -1 if arm else 1, limit)
             if arm and not settings.elbows or not arm and not settings.knees:
                 orientation = limb_frame(points[c] - points[a], orientation.apply(BACK), prior)
+                rate_limit = (16. if arm else 10.) if settings.constraints else np.inf
+                orientation = smooth_rotation(prior, orientation, settings.rotation_smoothing, score, dt, rate_limit)
                 bend = 0.
-            max_rate = (16. if arm else 10.) if settings.constraints else np.inf
-            if not (arm and settings.elbows):
-                orientation = smooth_rotation(prior, orientation, settings.rotation_smoothing, score, dt, max_rate)
-            if index and not track.cuts[index] and settings.constraints:
+                upper_score = score
+            if upper_score >= .32:
+                last_upper_seen[bone] = times[index]
+            elif upper_score == 0:
+                if continuous:
+                    previous_rest = previous_chest if arm else previous_root
+                    orientation = rest * previous_rest.inv() * prior
+                else:
+                    orientation = rest
+                if times[index] - last_upper_seen[bone] > MAX_INTERPOLATION_GAP:
+                    orientation = rotate_toward(orientation, rest, 1 - np.exp(-5 * dt))
+            if score >= .32:
+                last_distal_seen[bone] = times[index]
+            elif score == 0:
+                bend = last_bend[bone]
+                if times[index] - last_distal_seen[bone] > MAX_INTERPOLATION_GAP:
+                    bend *= np.exp(-5 * dt)
+            if continuous and settings.constraints:
                 previous_bend = last_bend[bone]
-                bend = previous_bend + np.clip(bend - previous_bend, -.9*max_rate*dt, .9*max_rate*dt)
+                bend_step = dt * (4 + 42 * np.clip((score - .35) / .55, 0., 1.))
+                bend = previous_bend + np.clip(bend - previous_bend, -bend_step, bend_step)
             last[bone] = orientation
             last_bend[bone] = bend
             relative = root.inv() * orientation
@@ -325,6 +316,7 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
                 relative = baseline * Rotation.from_rotvec(delta.as_rotvec() * settings.intensity)
             quaternions[index, bone] = relative.as_quat()
             bends[index, bone] = np.clip(bend * settings.intensity, -limit, limit)
+        previous_chest = chest
 
     if settings.ground or settings.foot_lock:
         contacts = contact_mask(times, world, root_estimate if settings.root_motion else np.zeros_like(root_estimate), conf, track.cuts)
@@ -392,7 +384,7 @@ def correct_feet(quaternions, positions, bends, contacts, clearance, cuts, setti
                 anchors[side] = None
                 continue
             target = feet[side] + .82 * blend[index, side] * (anchors[side] - feet[side])
-            pole = hip[side] + rotation[side].apply(DOWN * lengths[0] + FORWARD * .35)
+            pole = hip[side] + rotation[side].apply(DOWN * lengths[0])
             knee, ankle = two_bone_ik(hip[side], target, pole, *lengths)
             upper, lower = unit(knee - hip[side], DOWN), unit(ankle - knee, DOWN)
             angle = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))

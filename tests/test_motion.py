@@ -6,12 +6,12 @@ import cv2
 from scipy.spatial.transform import Rotation
 
 from fn2mc.capture import PoseTrack, Detection, CameraTracker, SubjectTracker, CORE, LEFT_RIGHT
-from fn2mc.capture import LS, RS, LH, RH, LHEEL, RHEEL, LTOE, RTOE
+from fn2mc.capture import LS, RS, LH, RH, LE, LW, LK, LA, LHEEL, RHEEL, LTOE, RTOE
 from fn2mc.editor import TimelineEditor
 from fn2mc.formats import animation_json, bridge, export, import_clip
 from fn2mc.reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks
 from fn2mc.retarget import (MotionSettings, correct_feet, endpoint, foot_bottom, limb_frame,
-                            observed_foot_clearance, retarget, solve_arm, torso_frame, two_bone_ik)
+                            observed_foot_clearance, retarget, solve_limb, torso_frame, two_bone_ik)
 from fn2mc.rig import (BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                        DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, bend_points, euler_track, matrices, neutral_clip)
 
@@ -86,11 +86,56 @@ def test_arm_swing_tracks_elbow_and_wrist_independently():
     wrist = elbow + np.array([0., 0., -1.])
     orientation = Rotation.from_rotvec(DOWN * np.pi)
     for _ in range(6):
-        orientation, bend = solve_arm(np.zeros(3), elbow, wrist, orientation, Rotation.identity(),
-                                      confidence=1., dt=1/30, smoothing=.35, constraints=True)
+        orientation, bend = solve_limb(np.zeros(3), elbow, wrist, orientation, Rotation.identity(),
+                                       1., 1., 1/30, .35, -1, np.deg2rad(150))
     np.testing.assert_allclose(orientation.apply(DOWN), elbow, atol=.02)
     forearm = (orientation * Rotation.from_rotvec(LEFT * bend)).apply(DOWN)
     np.testing.assert_allclose(forearm, wrist - elbow, atol=.03)
+
+
+def test_visible_knee_follows_a_fast_change_of_bending_plane():
+    upper = DOWN.copy()
+    prior = Rotation.from_rotvec(DOWN * (2 * np.pi / 3))
+    for _ in range(2):
+        prior, bend = solve_limb(np.zeros(3), upper, upper - FORWARD, prior, Rotation.identity(),
+                                 1., 1., 1/60, .35, 1, np.deg2rad(138))
+    lower = (prior * Rotation.from_rotvec(LEFT * bend)).apply(DOWN)
+    np.testing.assert_allclose(prior.apply(DOWN), upper, atol=1e-8)
+    assert np.dot(lower, -FORWARD) > np.cos(np.deg2rad(12))
+
+
+def test_retarget_keeps_the_elbow_pose_with_different_arm_proportions():
+    times = np.arange(6) / 30
+    points = np.zeros((len(times), 33, 3))
+    points[:, [LH, RH, LS, RS]] = [[.16, 0, 0], [-.16, 0, 0], [.22, -.4, 0], [-.22, -.4, 0]]
+    points[:, LE] = points[:, LS] + DOWN * .25
+    points[:, LW] = points[:, LE] + LEFT * .25
+    image = points[:, :, :2] + [.5, .6]
+    track = PoseTrack(times, image, points, np.ones((len(times), 33)),
+                      np.tile(np.eye(3), (len(times), 1, 1)), np.zeros(len(times), bool), "CPU")
+    clip = retarget(track, 1., MotionSettings(root_motion=False, ground=False, foot_lock=False))
+    _, transforms, bend = matrices(*clip.sample(times[-1]))
+    arm = Rotation.from_matrix(transforms[LEFT_ARM])
+    np.testing.assert_allclose(arm.apply(DOWN), DOWN, atol=.01)
+    np.testing.assert_allclose((arm * Rotation.from_rotvec(LEFT * bend[LEFT_ARM])).apply(DOWN), LEFT, atol=.01)
+
+
+def test_leg_outside_frame_does_not_follow_hallucinated_knee():
+    times = np.arange(31) / 30
+    points = np.zeros((len(times), 33, 3))
+    points[:, [LH, RH, LS, RS]] = [[.16, 0, 0], [-.16, 0, 0], [.22, -.4, 0], [-.22, -.4, 0]]
+    points[:, LK] = [.16, .35, -.26]
+    points[:, LA] = [.16, .70, 0]
+    image = points[:, :, :2] / 2 + [.5, .42]
+    image[4:, [LK, LA], 1] = 1.1
+    points[4:, [LK, LA], 0] += np.linspace(0, 1, len(times) - 4)[:, None]
+    track = PoseTrack(times, image, points, np.ones((len(times), 33)),
+                      np.tile(np.eye(3), (len(times), 1, 1)), np.zeros(len(times), bool), "CPU")
+    clip = retarget(track, 1., MotionSettings(root_motion=False, ground=False, foot_lock=False))
+    assert clip.bends[3, LEFT_LEG] > 1
+    np.testing.assert_allclose(clip.bends[4:10, LEFT_LEG], clip.bends[3, LEFT_LEG])
+    assert clip.bends[-1, LEFT_LEG] < .05
+    assert clip.warnings == ((times[4], "Tracking gap: review held joints"),)
 
 
 def test_background_tracker_rejects_motion_confined_to_the_floor():

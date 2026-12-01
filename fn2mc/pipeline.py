@@ -18,7 +18,7 @@ def process(info, start, end, capture_settings, motion_settings, progress=lambda
             check_cancel=lambda: None, track=None):
     if track is None:
         track = capture(info, start, end, capture_settings, progress, check_cancel)
-    identity = [cache_key(info, start, end, capture_settings), track.device, asdict(motion_settings), "retarget-v8"]
+    identity = [cache_key(info, start, end, capture_settings), track.device, asdict(motion_settings), "retarget-v9"]
     digest = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache = CACHE / "motion" / f"{digest}.npz"
     check_cancel()

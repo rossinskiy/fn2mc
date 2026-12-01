@@ -5,6 +5,7 @@ import numpy as np
 from .capture import CORE, LH, RH, LS, RS, LE, RE, LW, RW, LK, RK, LA, RA
 
 CHAINS = ((LS, LE, LW), (RS, RE, RW), (LH, LK, LA), (RH, RK, RA))
+MAX_INTERPOLATION_GAP = .21
 
 
 def unit(vector, fallback):
@@ -37,6 +38,9 @@ def reconstruct_landmarks(track, strength):
     times, confidence = track.times, track.confidence.copy()
     data = track.world.astype(float, copy=True)
     valid = (confidence >= .32) & np.isfinite(data).all(axis=-1)
+    limb_joints = [LE, RE, LW, RW, LK, RK, LA, RA]
+    visible = ((track.image[:, limb_joints] >= 0) & (track.image[:, limb_joints] <= 1)).all(axis=-1)
+    valid[:, limb_joints] &= visible
     reliable = valid[:, CORE].sum(axis=1) >= 3
     if reliable.sum() < 2:
         raise ValueError("Torso tracking is too weak to reconstruct motion.")
@@ -64,7 +68,7 @@ def reconstruct_landmarks(track, strength):
             left = known[max(0, slot - 1)]
             right = known[min(len(known) - 1, slot)]
             gap = times[right] - times[left]
-            can_fill = left < index < right and gap <= .21 and not track.cuts[left+1:right+1].any()
+            can_fill = left < index < right and gap <= MAX_INTERPOLATION_GAP and not track.cuts[left+1:right+1].any()
             if can_fill:
                 fraction = (times[index] - times[left]) / gap
                 data[index, joint] = data[left, joint] + fraction * (data[right, joint] - data[left, joint])
@@ -79,7 +83,7 @@ def reconstruct_landmarks(track, strength):
         gap = times[end - 1] - times[left]
         hard = (~reliable[left:end]).any()
         if hard or gap >= .16:
-            label = "Tracking gap: review held joints" if gap > .21 else "Low-confidence joints"
+            label = "Tracking gap: review held joints" if gap > MAX_INTERPOLATION_GAP else "Low-confidence joints"
             problems[left] = label
     for index in np.flatnonzero(track.cuts):
         problems[index] = "Scene cut: review the subject and trim at the cut"
@@ -118,8 +122,7 @@ def align_image_plane(track, points, confidence, aspect, strength):
         original = points[part, :, :2]
         centered = (image[part] - hips) * scale + original[:, [LH, RH]].mean(axis=1, keepdims=True)
         scores = confidence[part]
-        hip_scores = scores[:, [LH, RH]].min(axis=1, keepdims=True)
-        weight = np.clip((np.minimum(scores, hip_scores) - .42) / .43, 0., 1.)
+        weight = np.clip((scores - .42) / .38, 0., 1.)
         weight = np.where(np.isfinite(centered).all(axis=-1), weight, 0.)
         observed = np.where(weight[..., None] > 0, centered, original)
         observed = low_pass(track.times[part], observed, scores, strength, 3.5)

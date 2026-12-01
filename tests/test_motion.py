@@ -8,8 +8,8 @@ from fn2mc.capture import PoseTrack, Detection, SubjectTracker, CORE, LEFT_RIGHT
 from fn2mc.capture import LS, RS, LH, RH
 from fn2mc.editor import TimelineEditor
 from fn2mc.formats import animation_json, bridge, export, import_clip
-from fn2mc.reconstruct import estimate_roots, reconstruct_landmarks
-from fn2mc.retarget import MotionSettings, endpoint, limb_frame, retarget, torso_frame, two_bone_ik
+from fn2mc.reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks
+from fn2mc.retarget import MotionSettings, endpoint, limb_frame, retarget, solve_arm, torso_frame, two_bone_ik
 from fn2mc.rig import (BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                        DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, bend_points, euler_track, matrices, neutral_clip)
 
@@ -59,6 +59,36 @@ def test_torso_lean_keeps_waist_on_pelvis_and_chest_attached_after_export(tmp_pa
             joint_points = bend_points(attachments, TORSO, bends[TORSO])
             np.testing.assert_allclose(origins[TORSO] + joint_points @ transforms[TORSO].T,
                                        origins[chest_bones], atol=tolerance)
+
+
+def test_visible_landmarks_correct_roll_without_overwriting_depth():
+    times = np.arange(3) / 30
+    source = np.zeros((3, 33, 3))
+    source[:, [LH, RH, LS, RS]] = [[.16, 0, .02], [-.16, 0, -.02], [.22, -.4, .1], [-.22, -.4, -.1]]
+    aspect = 1.5
+    image = source[:, :, :2] / [aspect, 1.] / 2 + .5
+    world = Rotation.from_euler("z", 20, degrees=True).apply(source.reshape(-1, 3)).reshape(source.shape)
+    confidence = np.ones((3, 33))
+    confidence[0, LS] = .2
+    image[2, LS] = np.nan
+    track = PoseTrack(times, image, world, confidence, np.tile(np.eye(3), (3, 1, 1)),
+                      np.zeros(3, bool), "CPU")
+    aligned = align_image_plane(track, world, confidence, aspect, 0.)
+    np.testing.assert_allclose(aligned[1], source[1], atol=1e-8)
+    np.testing.assert_allclose(aligned[[0, 2], LS], world[[0, 2], LS], atol=1e-8)
+    np.testing.assert_allclose(aligned[:, :, 2], world[:, :, 2])
+
+
+def test_arm_swing_tracks_elbow_and_wrist_independently():
+    elbow = np.array([1., 1., 0.]) / np.sqrt(2)
+    wrist = elbow + np.array([0., 0., -1.])
+    orientation = Rotation.from_rotvec(DOWN * np.pi)
+    for _ in range(6):
+        orientation, bend = solve_arm(np.zeros(3), elbow, wrist, orientation, Rotation.identity(),
+                                      confidence=1., dt=1/30, smoothing=.35, constraints=True)
+    np.testing.assert_allclose(orientation.apply(DOWN), elbow, atol=.02)
+    forearm = (orientation * Rotation.from_rotvec(LEFT * bend)).apply(DOWN)
+    np.testing.assert_allclose(forearm, wrist - elbow, atol=.03)
 
 
 def test_unwrap_full_turn_and_quaternion_sign():

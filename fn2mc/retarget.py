@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 from .capture import (LEFT_EAR, RIGHT_EAR, LEFT_EYE, RIGHT_EYE, NOSE,
                       LA, RA, LH, RH, LK, RK, LS, RS, LE, RE, LW, RW,
                       LHEEL, RHEEL, LTOE, RTOE)
-from .reconstruct import estimate_roots, reconstruct_landmarks, unit
+from .reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks, unit
 from .rig import (BONES, BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                   PIVOTS, BEND_PIVOT, DOWN, LEFT, FORWARD, NEUTRAL, Clip)
 
@@ -128,6 +128,25 @@ def solve_limb(first, second, last, previous, rest, strength, sign, limit, dt, f
     return orientation, sign * min(bend, limit)
 
 
+def solve_arm(start, elbow, wrist, previous, chest, confidence, dt, smoothing, constraints):
+    upper = unit(elbow - start, previous.apply(DOWN))
+    lower = unit(wrist - elbow, upper)
+    aimed = smooth_rotation(previous, transport(previous, upper), smoothing, confidence, dt,
+                            14. if constraints else np.inf)
+    direction = aimed.apply(DOWN)
+    bend = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))
+    relaxed = limb_frame(direction, chest.apply(BACK), aimed)
+    reference = rotate_toward(aimed, relaxed, min(.1, dt * 2.5))
+    measured = transport(limb_frame(upper, -lower, previous), direction)
+    twist = (reference.inv() * measured).as_rotvec()[1]
+    # Track upper arm swing separately from roll so a fast change in elbow
+    # plane does not hold the whole arm back. Roll is ambiguous when straight.
+    certainty = np.clip((np.sin(bend) - .08) / .32, 0., 1.) * confidence
+    twist = np.clip(twist, -dt*19, dt*19) * certainty
+    orientation = reference * Rotation.from_rotvec(DOWN * twist)
+    return orientation, -min(bend, np.deg2rad(150) if constraints else np.pi - .01)
+
+
 def endpoint(rotation, bend, lengths):
     return rotation.apply(DOWN * lengths[0] + Rotation.from_rotvec(LEFT * bend).apply(DOWN * lengths[1]))
 
@@ -162,6 +181,7 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
     times = track.times - track.times[0]
     root_estimate = estimate_roots(track, world, conf, aspect, settings.position_smoothing,
                                    settings.camera_stabilization)
+    world = align_image_plane(track, world, conf, aspect, settings.position_smoothing)
     torso_lengths = np.linalg.norm((world[:, LS] + world[:, RS] - world[:, LH] - world[:, RH]) / 2, axis=1)
     scale = 10 / max(.2, np.median(torso_lengths))
     positions = np.zeros((count, len(BONES), 3))
@@ -188,6 +208,11 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
         root = torso_frame(hip_lateral, lower_down, last[BODY])
         chest = torso_frame(shoulder_lateral, pelvis - shoulders, root)
         head_lateral = points[LEFT_EAR] - points[RIGHT_EAR]
+        eye_line = points[LEFT_EYE, :2] - points[RIGHT_EYE, :2]
+        eye_confidence = conf[index, [LEFT_EYE, RIGHT_EYE]].min()
+        if np.linalg.norm(eye_line) > .025 and eye_confidence > .6:
+            visible_roll = unit(eye_line, [1., 0.]) * np.linalg.norm(head_lateral[:2])
+            head_lateral[:2] += np.clip((eye_confidence - .6) / .3, 0., 1.) * (visible_roll - head_lateral[:2])
         # Ear-to-eye geometry adds pitch evidence without substituting screen-space depth.
         face = (points[LEFT_EYE] + points[RIGHT_EYE]) / 2
         ears = (points[LEFT_EAR] + points[RIGHT_EAR]) / 2
@@ -240,13 +265,18 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
                 heel, toe = (LHEEL, LTOE) if bone == LEFT_LEG else (RHEEL, RTOE)
                 if min(conf[index, heel], conf[index, toe]) > .5:
                     foot_forward = points[toe] - points[heel]
-            orientation, bend = solve_limb(start, joint, end, prior, rest,
-                                            score, -1 if arm else 1, limit, dt, foot_forward)
+            if arm and settings.elbows:
+                orientation, bend = solve_arm(start, joint, end, prior, rest, score, dt,
+                                              settings.rotation_smoothing, settings.constraints)
+            else:
+                orientation, bend = solve_limb(start, joint, end, prior, rest, score, -1 if arm else 1,
+                                                limit, dt, foot_forward)
             if arm and not settings.elbows or not arm and not settings.knees:
                 orientation = limb_frame(points[c] - points[a], orientation.apply(BACK), prior)
                 bend = 0.
-            max_rate = (12. if arm else 10.) if settings.constraints else np.inf
-            orientation = smooth_rotation(prior, orientation, settings.rotation_smoothing, score, dt, max_rate)
+            max_rate = (16. if arm else 10.) if settings.constraints else np.inf
+            if not (arm and settings.elbows):
+                orientation = smooth_rotation(prior, orientation, settings.rotation_smoothing, score, dt, max_rate)
             if index and not track.cuts[index] and settings.constraints:
                 previous_bend = last_bend[bone]
                 bend = previous_bend + np.clip(bend - previous_bend, -.9*max_rate*dt, .9*max_rate*dt)

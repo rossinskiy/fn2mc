@@ -2,7 +2,7 @@
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF, QTransform
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QWidget
 from scipy.spatial.transform import Rotation
 
@@ -207,6 +207,11 @@ class PlayerViewport(QWidget):
                 matrix = QTransform()
                 if w and h and QTransform.quadToQuad(polygon([[0,0],[w,0],[w,h],[0,h]]), quad, matrix):
                     painter.save()
+                    # A sharply bent, nearly edge-on face can put the
+                    # projective texture's horizon inside its source rectangle.
+                    clip = QPainterPath()
+                    clip.addPolygon(quad)
+                    painter.setClipPath(clip)
                     painter.setTransform(matrix)
                     painter.drawImage(QRectF(0, 0, w, h), self.skin, QRectF(u, v, w, h))
                     painter.restore()

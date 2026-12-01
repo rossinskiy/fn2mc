@@ -99,6 +99,34 @@ def reconstruct_landmarks(track, strength):
     return data, confidence, tuple((float(times[index] - times[0]), label) for index, label in sorted(problems.items()))
 
 
+def align_image_plane(track, points, confidence, aspect, strength):
+    """Use reliable image landmarks for the viewing plane and retain metric depth."""
+    image = track.image * [aspect, 1.]
+    start, end = [LS, LH, LS, RS], [RS, RH, LH, RH]
+    screen_lengths = np.linalg.norm(image[:, start] - image[:, end], axis=-1)
+    world_lengths = np.linalg.norm(points[:, start, :2] - points[:, end, :2], axis=-1)
+    reliable = (np.minimum(confidence[:, start], confidence[:, end]) > .65) & (screen_lengths > .035)
+    result = points.copy()
+    segments = np.r_[0, np.flatnonzero(track.cuts[1:]) + 1, len(points)]
+    for left, right in zip(segments[:-1], segments[1:]):
+        part = slice(left, right)
+        use = reliable[part]
+        if not use.any():
+            continue
+        scale = np.median(world_lengths[part][use] / screen_lengths[part][use])
+        hips = image[part][:, [LH, RH]].mean(axis=1, keepdims=True)
+        original = points[part, :, :2]
+        centered = (image[part] - hips) * scale + original[:, [LH, RH]].mean(axis=1, keepdims=True)
+        scores = confidence[part]
+        hip_scores = scores[:, [LH, RH]].min(axis=1, keepdims=True)
+        weight = np.clip((np.minimum(scores, hip_scores) - .42) / .43, 0., 1.)
+        weight = np.where(np.isfinite(centered).all(axis=-1), weight, 0.)
+        observed = np.where(weight[..., None] > 0, centered, original)
+        observed = low_pass(track.times[part], observed, scores, strength, 3.5)
+        result[part, :, :2] = original + weight[..., None] * (observed - original)
+    return result
+
+
 def estimate_roots(track, points, confidence, aspect, strength, stabilize=True):
     """Fit perspective translation of hip-relative metric landmarks to image data."""
     q = np.c_[track.image.reshape(-1, 2), np.ones(len(points)*33)].reshape(-1, 33, 3)

@@ -175,6 +175,42 @@ def contact_mask(times, world, root_estimate, conf, cuts):
     return contacts
 
 
+def observed_foot_clearance(track, aspect, stabilize):
+    """Estimate the lowest sole's clearance from the local floor in the source."""
+    image = track.image
+    if stabilize:
+        homogeneous = np.concatenate([image, np.ones_like(image[:, :, :1])], axis=-1)
+        image = np.einsum("tij,tnj->tni", track.camera, homogeneous)[:, :, :2]
+    shoes = [[LHEEL, LTOE], [RHEEL, RTOE]]
+    sole_y = image[:, shoes, 1]
+    reliable = (track.confidence[:, shoes] > .60) & np.isfinite(sole_y)
+    lowest = np.where(reliable, sole_y, -np.inf).max(axis=(1, 2))
+    both_visible = reliable.any(axis=2).all(axis=1)
+    torso = (image[:, LS] + image[:, RS] - image[:, LH] - image[:, RH]) / 2
+    torso_size = np.linalg.norm(torso * [aspect, 1.], axis=1)
+    clearance = np.full(len(image), np.nan)
+    segments = np.r_[0, np.flatnonzero(track.cuts[1:]) + 1, len(image)]
+    for start, end in zip(segments[:-1], segments[1:]):
+        usable = torso_size[start:end]
+        usable = usable[np.isfinite(usable) & (usable > .04)]
+        floor_samples = np.flatnonzero(both_visible[start:end]) + start
+        if not len(usable) or len(floor_samples) < 4:
+            continue
+        pixels = 10 / np.median(usable)
+        support_times = track.times[floor_samples]
+        for index in range(start, end):
+            if not np.isfinite(lowest[index]):
+                continue
+            left, right = np.searchsorted(support_times, track.times[index] + [-.65, .65])
+            if right - left < 4:
+                continue
+            floor = np.quantile(lowest[floor_samples[left:right]], .76)
+            gap = np.clip((floor - lowest[index]) * pixels - .55, 0., 36.)
+            if both_visible[index] or gap == 0:
+                clearance[index] = gap
+    return clearance
+
+
 def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None):
     world, conf, warnings = reconstruct_landmarks(track, settings.position_smoothing)
     count = len(world)
@@ -292,11 +328,13 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
 
     if settings.ground or settings.foot_lock:
         contacts = contact_mask(times, world, root_estimate if settings.root_motion else np.zeros_like(root_estimate), conf, track.cuts)
-        correct_feet(quaternions, positions, bends, contacts, track.cuts, settings, check_cancel)
+        clearance = observed_foot_clearance(track, aspect, settings.camera_stabilization)
+        contacts[clearance > .3] = False
+        correct_feet(quaternions, positions, bends, contacts, clearance, track.cuts, settings, check_cancel)
     return Clip(times, quaternions, positions, bends, warnings=warnings)
 
 
-def correct_feet(quaternions, positions, bends, contacts, cuts, settings, check_cancel):
+def correct_feet(quaternions, positions, bends, contacts, clearance, cuts, settings, check_cancel):
     anchors = [None, None]
     bone_to_root = PIVOTS[list(LEGS)] - PIVOTS[BODY]
     lengths = (6., 6.)
@@ -319,17 +357,22 @@ def correct_feet(quaternions, positions, bends, contacts, cuts, settings, check_
         angles = bends[index, list(LEGS)]
         feet = [joint + endpoint(facing, angle, lengths) for joint, facing, angle in zip(hip, rotation, angles)]
         bottom = [foot_bottom(facing, angle, foot) for facing, angle, foot in zip(rotation, angles, feet)]
+        observed = settings.ground and np.isfinite(clearance[index])
+        surface = floor - clearance[index] if observed else floor
         if settings.ground:
-            depth = max(bottom) + floor_offset - floor
-            if depth > 0:
-                floor_offset -= depth
-            elif contacts[index].any():
-                planted = max(h for h, contact in zip(bottom, contacts[index]) if contact)
-                floor_offset += np.clip(floor - (planted + floor_offset), -.35, .35) * .3
+            if observed:
+                correction = surface - max(bottom)
+                floor_offset = correction
             else:
-                floor_offset *= .94
-            # Contact-based lift is limited so a true aerial phase stays airborne.
-            correction = min(floor_offset, floor - max(bottom))
+                depth = max(bottom) + floor_offset - floor
+                if depth > 0:
+                    floor_offset -= depth
+                elif contacts[index].any():
+                    planted = max(h for h, contact in zip(bottom, contacts[index]) if contact)
+                    floor_offset += np.clip(floor - (planted + floor_offset), -.35, .35) * .3
+                else:
+                    floor_offset *= .94
+                correction = min(floor_offset, floor - max(bottom))
             positions[index, BODY, 1] += correction
             hip[:, 1] += correction
             for foot in feet:
@@ -356,3 +399,11 @@ def correct_feet(quaternions, positions, bends, contacts, cuts, settings, check_
             direction = limb_frame(upper, lower if angle > .07 else rotation[side].apply(BACK), rotation[side])
             quaternions[index, bone] = (root.inv() * direction).as_quat()
             bends[index, bone] = min(angle, np.deg2rad(138)) if settings.constraints else angle
+            if observed:
+                refined = hip[side] + endpoint(direction, bends[index, bone], lengths)
+                bottom[side] = foot_bottom(direction, bends[index, bone], refined) - correction
+        if observed:
+            # IK changes the sole height, so re-anchor the final pose as well.
+            after_ik = surface - max(bottom) - correction
+            positions[index, BODY, 1] += after_ik
+            floor_offset += after_ik

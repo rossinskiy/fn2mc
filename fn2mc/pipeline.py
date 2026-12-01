@@ -16,7 +16,7 @@ from .rig import Clip
 
 def process(info, start, end, capture_settings, motion_settings, progress=lambda *_: None,
             check_cancel=lambda: None, track=None):
-    identity = [cache_key(info, start, end, capture_settings), asdict(motion_settings), "retarget-v7"]
+    identity = [cache_key(info, start, end, capture_settings), asdict(motion_settings), "retarget-v8"]
     digest = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache = CACHE / "motion" / f"{digest}.npz"
     if track is None:

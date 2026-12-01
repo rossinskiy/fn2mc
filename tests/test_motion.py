@@ -2,14 +2,16 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import cv2
 from scipy.spatial.transform import Rotation
 
-from fn2mc.capture import PoseTrack, Detection, SubjectTracker, CORE, LEFT_RIGHT
-from fn2mc.capture import LS, RS, LH, RH
+from fn2mc.capture import PoseTrack, Detection, CameraTracker, SubjectTracker, CORE, LEFT_RIGHT
+from fn2mc.capture import LS, RS, LH, RH, LHEEL, RHEEL, LTOE, RTOE
 from fn2mc.editor import TimelineEditor
 from fn2mc.formats import animation_json, bridge, export, import_clip
 from fn2mc.reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks
-from fn2mc.retarget import MotionSettings, endpoint, limb_frame, retarget, solve_arm, torso_frame, two_bone_ik
+from fn2mc.retarget import (MotionSettings, correct_feet, endpoint, foot_bottom, limb_frame,
+                            observed_foot_clearance, retarget, solve_arm, torso_frame, two_bone_ik)
 from fn2mc.rig import (BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                        DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, bend_points, euler_track, matrices, neutral_clip)
 
@@ -89,6 +91,83 @@ def test_arm_swing_tracks_elbow_and_wrist_independently():
     np.testing.assert_allclose(orientation.apply(DOWN), elbow, atol=.02)
     forearm = (orientation * Rotation.from_rotvec(LEFT * bend)).apply(DOWN)
     np.testing.assert_allclose(forearm, wrist - elbow, atol=.03)
+
+
+def test_background_tracker_rejects_motion_confined_to_the_floor():
+    height, width = 240, 320
+    gradient = np.broadcast_to(np.linspace(62, 145, height, dtype=np.uint8)[:, None], (height, width)).copy()
+    tracker = CameraTracker()
+    for x in range(0, 43, 3):
+        frame = gradient.copy()
+        # Moving detail on the stage floor is insufficient evidence of a pan.
+        for y in (207, 218, 229):
+            for center in range(36, 272, 20):
+                cv2.rectangle(frame, (center+x, y), (center+x+6, y+5), 85, -1)
+        transform, cut = tracker.update(cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB), [])
+        assert not cut
+        np.testing.assert_array_equal(transform, np.eye(3))
+
+
+def test_background_tracker_keeps_real_pan_and_zoom():
+    height, width = 240, 320
+    rng = np.random.default_rng(34)
+    background = np.full((height, width), 160, np.uint8)
+    for i in range(120):
+        x, y = rng.integers([10, 10], [width-10, height-10])
+        cv2.rectangle(background, (x, y), (x+4+(i % 5), y+5), int(rng.integers(28, 110)), -1)
+    tracker = CameraTracker()
+    transform, _ = tracker.update(cv2.cvtColor(background, cv2.COLOR_GRAY2RGB), [])
+    for step in range(1, 6):
+        affine = cv2.getRotationMatrix2D((width/2, height/2), 0, 1 + .008*step)
+        affine[:, 2] += [4*step, -2*step]
+        moved = cv2.warpAffine(background, affine, (width, height), borderValue=160)
+        transform, cut = tracker.update(cv2.cvtColor(moved, cv2.COLOR_GRAY2RGB), [])
+        assert not cut
+    pixels = np.diag([width, height, 1])
+    expected = np.linalg.inv(pixels) @ np.linalg.inv(np.vstack([affine, [0, 0, 1]])) @ pixels
+    np.testing.assert_allclose(transform, expected, atol=.005)
+
+
+def test_source_feet_distinguish_one_foot_step_from_a_jump():
+    times = np.arange(60) / 30
+    landmarks = np.full((len(times), 33, 2), .5)
+    landmarks[:, [LS, RS], 1] = .32
+    landmarks[:, [LH, RH], 1] = .56
+    landmarks[:, [LHEEL, RHEEL, LTOE, RTOE], 1] = .88
+    landmarks[5:13, [LHEEL, LTOE], 1] = .72
+    landmarks[24:33, [LHEEL, RHEEL, LTOE, RTOE], 1] = .82
+    confidence = np.ones((len(times), 33))
+    confidence[27, [RHEEL, RTOE]] = 0
+    track = PoseTrack(times, landmarks, np.zeros((len(times), 33, 3)), confidence,
+                      np.tile(np.eye(3), (len(times), 1, 1)), np.zeros(len(times), bool), "CPU")
+    clearance = observed_foot_clearance(track, 1., True)
+    assert clearance[8] == 0
+    assert clearance[15] == 0
+    assert clearance[25] == pytest.approx(1.95)
+    assert np.isnan(clearance[27])
+
+
+def test_ground_correction_removes_body_drift_and_preserves_observed_airtime():
+    count = 9
+    q = np.tile([0., 0., 0., 1.], (count, len(BONES), 1))
+    p = np.zeros((count, len(BONES), 3))
+    p[:, BODY, 1] = np.linspace(-2, -12, count)
+    p[:, BODY, 0] = np.linspace(0, 2, count)
+    bends = np.zeros((count, len(BONES)))
+    target = np.array([0., 0., 0., 0., 3.2, 0., 0., 0., 0.])
+    contacts = np.tile(target[:, None] == 0, (1, 2))
+    correct_feet(q, p, bends, contacts, target, np.zeros(count, bool), MotionSettings(), lambda: None)
+    lowest = []
+    for angles, pos, bend in zip(q, p, bends):
+        origins, transforms, _ = matrices(angles, pos, bend, np.ones_like(pos))
+        soles = []
+        for bone in (LEFT_LEG, RIGHT_LEG):
+            leg = Rotation.from_matrix(transforms[bone])
+            sole = origins[bone] + endpoint(leg, bend[bone], (6., 6.))
+            soles.append(foot_bottom(leg, bend[bone], sole))
+        lowest.append(max(soles))
+    np.testing.assert_allclose(lowest, 24 - target, atol=1e-8)
+    np.testing.assert_array_equal(p[:, BODY, 0], np.linspace(0, 2, count))
 
 
 def test_unwrap_full_turn_and_quaternion_sign():

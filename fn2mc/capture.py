@@ -174,12 +174,53 @@ class SubjectTracker:
 
 
 class CameraTracker:
-    """Estimate background image motion outside all detected person boxes."""
+    """Align to a background reference instead of integrating frame-to-frame noise."""
 
     def __init__(self):
         self.previous = None
-        self.features = None
+        self.reference = None
         self.accumulated = np.eye(3)
+
+    @staticmethod
+    def spread(points, size):
+        if len(points) < 16:
+            return False
+        return cv2.contourArea(cv2.convexHull(points)) >= .14 * np.prod(size)
+
+    def match_background(self, gray, mask, size):
+        reference, features, reference_transform = self.reference
+        other, status, error = cv2.calcOpticalFlowPyrLK(reference, gray, features, None)
+        if other is None:
+            return None
+        returned, reverse_status, _ = cv2.calcOpticalFlowPyrLK(gray, reference, other, None)
+        if returned is None:
+            return None
+        target = other.reshape(-1, 2)
+        source = features.reshape(-1, 2)
+        pixels = np.clip(np.rint(target).astype(int), 0, size - 1)
+        keep = ((status.ravel() == 1) & (reverse_status.ravel() == 1) & (error.ravel() < 18) &
+                ((target >= 0) & (target < size)).all(axis=1) &
+                (np.linalg.norm(returned.reshape(-1, 2) - source, axis=1) < .85) &
+                (mask[pixels[:, 1], pixels[:, 0]] != 0))
+        if keep.sum() < 16:
+            return None
+        affine, inliers = cv2.estimateAffinePartial2D(source[keep], target[keep], ransacReprojThreshold=1.)
+        if affine is None or inliers.mean() < .65:
+            return None
+        selected = inliers.ravel().astype(bool)
+        if not self.spread(source[keep][selected], size) or not self.spread(target[keep][selected], size):
+            return None
+        scale = np.linalg.norm(affine[:, 0])
+        translation = np.linalg.norm(affine[:, 2] / size)
+        angle = abs(np.arctan2(affine[1, 0], affine[0, 0]))
+        if not (.80 < scale < 1.25 and translation < .28 and angle < .26):
+            return None
+        corners = np.array([[0, 0], [size[0], 0], [0, size[1]], size])
+        displacement = corners @ (affine[:, :2] - np.eye(2)).T + affine[:, 2]
+        if np.linalg.norm(displacement, axis=1).max() < .7:
+            return reference_transform, False
+        refresh = translation > .10 or abs(scale - 1) > .08 or angle > .09
+        return np.vstack([affine, [0, 0, 1]]) @ reference_transform, refresh
 
     def update(self, rgb, candidates):
         size_ratio = 320 / max(rgb.shape[:2])
@@ -192,26 +233,26 @@ class CameraTracker:
             cut = np.mean(difference > 43) > .63 and difference.mean() > 48
             if cut:
                 self.accumulated = np.eye(3)
-            elif self.features is not None and len(self.features) >= 12:
-                other, status, error = cv2.calcOpticalFlowPyrLK(self.previous, gray, self.features, None)
-                if other is not None:
-                    keep = (status.ravel() == 1) & (error.ravel() < 23)
-                    if keep.sum() >= 12:
-                        source = self.features[keep].reshape(-1, 2)
-                        target = other[keep].reshape(-1, 2)
-                        affine, inliers = cv2.estimateAffinePartial2D(source, target, ransacReprojThreshold=2.)
-                        if affine is not None and inliers.sum() >= 12 and np.ptp(source, axis=0).max() > width * .15:
-                            scale = np.linalg.norm(affine[:, 0])
-                            if .88 < scale < 1.12 and np.linalg.norm(affine[:, 2]) < width * .2:
-                                self.accumulated = np.vstack([affine, [0, 0, 1]]) @ self.accumulated
+                self.reference = None
         mask = np.full_like(gray, 255)
         for pose in candidates:
             valid = (pose.confidence > .3) & np.isfinite(pose.image).all(axis=1)
             if valid.any():
-                low = np.maximum(0, (pose.image[valid].min(axis=0) * size - 12)).astype(int)
-                high = np.minimum(size, (pose.image[valid].max(axis=0) * size + 12)).astype(int)
+                low = np.clip((pose.image[valid].min(axis=0) - [.055, .06]) * size, 0, size).astype(int)
+                # Moving shadows can extend well beneath the tracked feet.
+                high = np.clip((pose.image[valid].max(axis=0) + [.055, .13]) * size, 0, size).astype(int)
                 mask[low[1]:high[1], low[0]:high[0]] = 0
-        self.features = cv2.goodFeaturesToTrack(gray, 100, .015, 8, mask=mask)
+        refresh = self.reference is None
+        if self.reference is not None:
+            measurement = self.match_background(gray, mask, size)
+            if measurement is not None:
+                self.accumulated, refresh = measurement
+        if refresh:
+            strong_mask = mask.copy()
+            strong_mask[cv2.cornerMinEigenVal(gray, 5) < .0003] = 0
+            features = cv2.goodFeaturesToTrack(gray, 100, .025, 8, mask=strong_mask)
+            if features is not None and self.spread(features.reshape(-1, 2), size):
+                self.reference = gray, features, self.accumulated.copy()
         self.previous = gray
         denormalize = np.diag([width, height, 1])
         return np.linalg.inv(denormalize) @ np.linalg.inv(self.accumulated) @ denormalize, cut
@@ -220,7 +261,7 @@ class CameraTracker:
 def cache_key(info, start, end, settings):
     stamp = info.path.stat()
     identity = [str(info.path), stamp.st_size, stamp.st_mtime_ns, start, end,
-                asdict(settings), MODELS[settings.model], "mediapipe-0.10.32-association-v3"]
+                asdict(settings), MODELS[settings.model], "mediapipe-0.10.32-background-v4"]
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 

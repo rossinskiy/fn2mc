@@ -46,7 +46,7 @@ public class Bridge {
             for (int index = 0; index < count; index++) {
                 // The last loop boundary belongs to the next cycle. Take its left limit.
                 float tick = Math.min(index / (float) subdivision, Math.max(0, Math.nextDown(length)));
-                var data = new AnimationData(tick % 1, 0, false);
+                var data = new AnimationData(0, tick % 1, false);
                 controller.setupAnim(data);
                 for (String name : BONES) {
                     PlayerAnimBone bone = controller.get3DTransform(name);

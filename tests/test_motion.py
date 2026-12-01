@@ -11,7 +11,8 @@ from fn2mc.editor import TimelineEditor
 from fn2mc.formats import animation_json, bridge, export, import_clip
 from fn2mc.reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks
 from fn2mc.retarget import (MotionSettings, correct_feet, endpoint, foot_bottom, limb_frame,
-                            observed_foot_clearance, retarget, solve_limb, torso_frame, two_bone_ik)
+                            observed_foot_clearance, retarget, solve_limb, stabilize_lateral_axis,
+                            torso_frame, two_bone_ik)
 from fn2mc.rig import (BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                        DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, bend_points, euler_track, matrices, neutral_clip)
 
@@ -91,6 +92,31 @@ def test_arm_swing_tracks_elbow_and_wrist_independently():
     np.testing.assert_allclose(orientation.apply(DOWN), elbow, atol=.02)
     forearm = (orientation * Rotation.from_rotvec(LEFT * bend)).apply(DOWN)
     np.testing.assert_allclose(forearm, wrist - elbow, atol=.03)
+
+
+def test_arm_limits_prevent_an_instant_axial_flip():
+    rest = Rotation.identity()
+    elbow = DOWN.copy()
+    wrist = elbow - FORWARD
+    dt = 1 / 30
+    rotation, bend = solve_limb(np.zeros(3), elbow, wrist, rest, rest,
+                                1., 1., dt, .35, -1, np.deg2rad(150))
+    np.testing.assert_allclose(rotation.apply(DOWN), DOWN, atol=1e-8)
+    assert .5 < rotation.magnitude() <= 20 * dt + 1e-8
+    assert bend == -np.pi / 2
+
+
+def test_torso_rejects_an_isolated_reversal_and_preserves_a_real_turn():
+    times = np.arange(61) / 30
+    lateral = Rotation.from_euler("y", np.pi * times).apply(LEFT)
+    cuts = np.zeros(len(times), bool)
+    np.testing.assert_array_equal(stabilize_lateral_axis(times, lateral, cuts), lateral)
+    corrupted = lateral.copy()
+    corrupted[11:13] *= -1
+    fixed = stabilize_lateral_axis(times, corrupted, cuts)
+    np.testing.assert_allclose(fixed, lateral, atol=.012)
+    cuts[12] = True
+    np.testing.assert_array_equal(stabilize_lateral_axis(times, corrupted, cuts), corrupted)
 
 
 def test_visible_knee_follows_a_fast_change_of_bending_plane():
@@ -393,3 +419,16 @@ def test_rejects_invalid_json(tmp_path):
     path.write_text('{"version":3,"emote":{"endTick":4}}', encoding="utf-8")
     with pytest.raises(ValueError, match="Official Emotecraft reader rejected"):
         bridge("inspect", path)
+
+
+def test_official_preview_samples_between_game_ticks(tmp_path):
+    clip = neutral_clip()
+    clip.times[-1] = .05
+    clip.rotations[-1, LEFT_ARM] = Rotation.from_euler("z", 80, degrees=True).as_quat()
+    clip.bends[-1, LEFT_ARM] = -1.2
+    target = tmp_path / "arm.json"
+    export(clip, target, tolerance=0)
+    decoded, _ = import_clip(target, subdivision=4)
+    rotations, _, bends, _ = decoded.sample(.025)
+    assert_rotations(rotations[LEFT_ARM], Rotation.from_euler("z", 40, degrees=True).as_quat())
+    assert bends[LEFT_ARM] == pytest.approx(-.6)

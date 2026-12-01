@@ -43,6 +43,26 @@ def torso_frame(lateral, downward, fallback):
     return Rotation.from_matrix(np.column_stack([x, np.cross(z, x), z]))
 
 
+def stabilize_lateral_axis(times, lateral, cuts):
+    """Interpolate short reversals bracketed by consistent torso directions."""
+    result = lateral.copy()
+    directions = lateral / np.maximum(np.linalg.norm(lateral, axis=1, keepdims=True), 1e-8)
+    segments = np.cumsum(cuts)
+    for span in range(2, min(len(times), 7)):
+        left, right = directions[:-span], directions[span:]
+        reference = left + right
+        interval = times[span:] - times[:-span]
+        reversal = ((interval <= .14) & (segments[:-span] == segments[span:])
+                    & (np.sum(left * right, axis=1) > .65))
+        for offset in range(1, span):
+            reversal &= np.sum(directions[offset:offset + len(left)] * reference, axis=1) < 0
+        start = np.flatnonzero(reversal)
+        for offset in range(1, span):
+            weight = (times[start + offset] - times[start]) / interval[start]
+            result[start + offset] = lateral[start] + weight[:, None] * (lateral[start + span] - lateral[start])
+    return result
+
+
 def limb_frame(direction, bend_toward, previous):
     y = unit(direction, previous.apply(DOWN))
     reference = bend_toward - y * np.dot(bend_toward, y)
@@ -106,12 +126,13 @@ def two_bone_ik(start, target, pole, first, second):
 
 
 def solve_limb(start, joint, end, previous, rest, upper_confidence, confidence,
-               dt, smoothing, sign, limit):
+               dt, smoothing, sign, limit, constraints=True):
     upper = unit(joint - start, previous.apply(DOWN))
     lower = unit(end - joint, upper)
     visible = np.clip((upper_confidence - .25) / .65, 0., 1.)
+    arm_limits = sign < 0 and constraints
     aimed = smooth_rotation(previous, transport(previous, upper), smoothing * (1 - .55 * visible),
-                            upper_confidence, dt)
+                            upper_confidence, dt, 28. if arm_limits else np.inf)
     direction = aimed.apply(DOWN)
     bend = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))
     # A bent limb exposes its hinge plane. Follow that plane quickly while
@@ -122,8 +143,12 @@ def solve_limb(start, joint, end, previous, rest, upper_confidence, confidence,
     reference = rotate_toward(aimed, relaxed, min(.12, dt * 3) * (1 - plane * reliable))
     observed = transport(limb_frame(upper, sign * lower, aimed), direction)
     twist = (reference.inv() * observed).as_rotvec()[1]
-    weight = (1 - np.exp(-dt * (32 + 42 * reliable))) * plane * reliable
-    return reference * Rotation.from_rotvec(DOWN * twist * weight), sign * min(bend, limit)
+    step = twist * (1 - np.exp(-dt * (32 + 42 * reliable))) * plane * reliable
+    if arm_limits:
+        # Foreshortening can make the estimated elbow plane flip by almost
+        # half a turn in one frame. Keep axial roll within a playable rate.
+        step = np.clip(step, -20 * dt, 20 * dt)
+    return reference * Rotation.from_rotvec(DOWN * step), sign * min(bend, limit)
 
 
 def endpoint(rotation, bend, lengths):
@@ -198,6 +223,8 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
     root_estimate = estimate_roots(track, world, conf, aspect, settings.position_smoothing,
                                    settings.camera_stabilization)
     world = align_image_plane(track, world, conf, aspect, settings.position_smoothing)
+    hips = stabilize_lateral_axis(times, world[:, LH] - world[:, RH], track.cuts)
+    shoulders_axis = stabilize_lateral_axis(times, world[:, LS] - world[:, RS], track.cuts)
     torso_lengths = np.linalg.norm((world[:, LS] + world[:, RS] - world[:, LH] - world[:, RH]) / 2, axis=1)
     scale = 10 / max(.2, np.median(torso_lengths))
     positions = np.zeros((count, len(BONES), 3))
@@ -221,8 +248,8 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
         p_left, p_right = points[LH], points[RH]
         s_left, s_right = points[LS], points[RS]
         pelvis, shoulders = (p_left + p_right) / 2, (s_left + s_right) / 2
-        hip_lateral = p_left - p_right
-        shoulder_lateral = s_left - s_right
+        hip_lateral = hips[index]
+        shoulder_lateral = shoulders_axis[index]
         if min(conf[index, LH], conf[index, RH]) < .38:
             hip_lateral = shoulder_lateral
         lower_down = unit(.65 * DOWN + .35 * unit(pelvis - shoulders, DOWN), DOWN)
@@ -247,8 +274,11 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
         face_conf = min(conf[index, LEFT_EAR], conf[index, RIGHT_EAR], conf[index, NOSE])
         head = chest * Rotation.from_rotvec(relative_head.as_rotvec() * np.clip(face_conf * 1.6, 0, 1))
 
-        root = smooth_rotation(last[BODY], root, settings.rotation_smoothing, conf[index, [LH, RH]].mean(), dt)
-        chest = smooth_rotation(last[TORSO], chest, settings.rotation_smoothing, conf[index, [LS, RS]].mean(), dt)
+        torso_speed = 16. if settings.constraints and continuous else np.inf
+        root = smooth_rotation(last[BODY], root, settings.rotation_smoothing, conf[index, [LH, RH]].mean(),
+                               dt, torso_speed)
+        chest = smooth_rotation(last[TORSO], chest, settings.rotation_smoothing, conf[index, [LS, RS]].mean(),
+                                dt, torso_speed)
         head = smooth_rotation(last[HEAD], head, settings.rotation_smoothing, face_conf, dt)
         previous_root = last[BODY]
         last[BODY], last[TORSO], last[HEAD] = root, chest, head
@@ -280,7 +310,8 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
             # Preserve the upper and lower segment directions. Fitting the
             # wrist to the Minecraft arm's 4:6 ratio would move the elbow.
             orientation, bend = solve_limb(start, joint, end, prior, rest, upper_score, score, dt,
-                                           settings.rotation_smoothing, -1 if arm else 1, limit)
+                                           settings.rotation_smoothing, -1 if arm else 1, limit,
+                                           settings.constraints and continuous)
             if arm and not settings.elbows or not arm and not settings.knees:
                 orientation = limb_frame(points[c] - points[a], orientation.apply(BACK), prior)
                 rate_limit = (16. if arm else 10.) if settings.constraints else np.inf

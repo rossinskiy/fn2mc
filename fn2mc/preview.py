@@ -61,7 +61,30 @@ def flex_mesh(vertices, bone, angle):
         weight = 1 - weight
     origin = np.array([0., pivot, 0.])
     transforms = Rotation.from_rotvec(np.c_[weight * angle, weight * 0, weight * 0])
-    return transforms.apply(vertices - origin) + origin
+    bent = transforms.apply(vertices - origin) + origin
+    # Join the inner faces at their miter. Rotating the centre row along
+    # the outer arc on both sides would fold the inner faces over each other.
+    side = -1 if bone == TORSO else 1
+    depth_sign = side * np.sign(angle)
+    inner = (vertices[:, 1] == pivot) & (depth_sign * vertices[:, 2] > 0)
+    tangent = np.tan(min(abs(angle), np.pi - 1e-6) / 2)
+    depth = np.minimum(depth_sign * vertices[inner, 2], 2 / tangent)
+    bent[inner, 1] = pivot - side * tangent * depth
+    bent[inner, 2] = depth_sign * depth
+    return bent
+
+
+def texture_transform(projection, quad, width, height, triangle):
+    if triangle is None:
+        matrix = QTransform()
+        source = polygon([[0,0],[width,0],[width,height],[0,height]])
+        return matrix if QTransform.quadToQuad(source, quad, matrix) else None
+    a, b, c = projection
+    if triangle == 0:
+        across, down = (b - a) / width, (c - b) / height
+    else:
+        across, down = (b - c) / width, (c - a) / height
+    return QTransform(*across, *down, *a)
 
 
 class VideoViewport(QWidget):
@@ -181,21 +204,27 @@ class PlayerViewport(QWidget):
         faces = []
         for bone, (low, high, uv, layer, color, grow) in PARTS.items():
             split = BEND_PIVOT.get(bone)
+            angle = bends[bone]
             surfaces = [(low, high, uv)]
             if self.skin is not None:
                 surfaces.append((np.array(low) - grow, np.array(high) + grow, layer))
             for start, end, atlas in surfaces:
                 for verts, texture in box_faces(start, end, atlas, split, np.subtract(high, low)):
-                    verts = flex_mesh(verts, bone, bends[bone]) @ transforms[bone].T + origins[bone]
-                    normal = np.cross(verts[1] - verts[0], verts[2] - verts[0])
-                    if np.dot(normal, camera_at - verts.mean(axis=0)) >= 0:
-                        continue
-                    projection, depth = project(verts)
-                    if min(depth) <= 0:
-                        continue
-                    brightness = .72 + .28 * abs(np.dot(normal / max(np.linalg.norm(normal), .001), [0.18, -.48, -.69]))
-                    faces.append((float(depth.mean()), projection, texture, color, brightness))
-        for _, projection, texture, color, brightness in sorted(faces, key=lambda face: face[0], reverse=True):
+                    joint = split is not None and abs(angle) >= 1e-8 and (verts[:, 1] == split).any()
+                    verts = flex_mesh(verts, bone, angle) @ transforms[bone].T + origins[bone]
+                    # The deformed strips are no longer planar. Projecting
+                    # them as quads can drop a whole face from the preview.
+                    pieces = enumerate((verts[[0, 1, 2]], verts[[0, 2, 3]])) if joint else [(None, verts)]
+                    for triangle, points in pieces:
+                        normal = np.cross(points[1] - points[0], points[2] - points[0])
+                        if np.dot(normal, camera_at - points.mean(axis=0)) >= 0:
+                            continue
+                        projection, depth = project(points)
+                        if min(depth) <= 0:
+                            continue
+                        brightness = .72 + .28 * abs(np.dot(normal / max(np.linalg.norm(normal), .001), [0.18, -.48, -.69]))
+                        faces.append((float(depth.mean()), projection, texture, color, brightness, triangle))
+        for _, projection, texture, color, brightness, triangle in sorted(faces, key=lambda face: face[0], reverse=True):
             quad = polygon(projection)
             if self.skin is None:
                 tint = QColor(color).darker(round(100 / brightness))
@@ -204,8 +233,8 @@ class PlayerViewport(QWidget):
                 painter.drawPolygon(quad)
             else:
                 u, v, w, h = texture
-                matrix = QTransform()
-                if w and h and QTransform.quadToQuad(polygon([[0,0],[w,0],[w,h],[0,h]]), quad, matrix):
+                matrix = texture_transform(projection, quad, w, h, triangle)
+                if matrix is not None:
                     painter.save()
                     # A sharply bent, nearly edge-on face can put the
                     # projective texture's horizon inside its source rectangle.

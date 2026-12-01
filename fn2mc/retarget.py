@@ -15,6 +15,10 @@ from .rig import (BONES, BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT
 CHAINS = ((LEFT_ARM, LS, LE, LW), (RIGHT_ARM, RS, RE, RW),
           (LEFT_LEG, LH, LK, LA), (RIGHT_LEG, RH, RK, RA))
 LEGS = (LEFT_LEG, RIGHT_LEG)
+UPPER_BODY = [HEAD, LEFT_ARM, RIGHT_ARM]
+WAIST = PIVOTS[BODY] - PIVOTS[TORSO]
+TORSO_HINGE = DOWN * BEND_PIVOT[TORSO]
+CHEST_OFFSETS = PIVOTS[UPPER_BODY] - (PIVOTS[TORSO] + TORSO_HINGE)
 BACK = -FORWARD
 
 
@@ -212,11 +216,11 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
         bends[index, TORSO] = flexion
         quaternions[index, [BODY, TORSO, HEAD]] = np.array([root.as_quat(), torso_base.as_quat(), (root.inv() * head).as_quat()])
 
-        torso_joint = DOWN * BEND_PIVOT[TORSO]
-        for bone in (HEAD, LEFT_ARM, RIGHT_ARM):
-            offset = PIVOTS[bone] - torso_joint
-            chest_attachment = torso_base.apply(torso_joint) + torso_local.apply(offset)
-            positions[index, bone] = chest_attachment - PIVOTS[bone]
+        # Minecraft's torso rotates at the neck. Offset the rotation so its
+        # lower edge stays centered on the pelvis shared with the thighs.
+        positions[index, TORSO] = WAIST - torso_base.apply(WAIST)
+        hinge = PIVOTS[TORSO] + positions[index, TORSO] + torso_base.apply(TORSO_HINGE)
+        positions[index, UPPER_BODY] = hinge + torso_local.apply(CHEST_OFFSETS) - PIVOTS[UPPER_BODY]
 
         for bone, a, b, c in CHAINS:
             arm = bone in (LEFT_ARM, RIGHT_ARM)

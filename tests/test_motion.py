@@ -5,12 +5,13 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from fn2mc.capture import PoseTrack, Detection, SubjectTracker, CORE, LEFT_RIGHT
+from fn2mc.capture import LS, RS, LH, RH
 from fn2mc.editor import TimelineEditor
 from fn2mc.formats import animation_json, bridge, export, import_clip
 from fn2mc.reconstruct import estimate_roots, reconstruct_landmarks
-from fn2mc.retarget import endpoint, limb_frame, torso_frame, two_bone_ik
+from fn2mc.retarget import MotionSettings, endpoint, limb_frame, retarget, torso_frame, two_bone_ik
 from fn2mc.rig import (BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
-                       DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, euler_track, matrices, neutral_clip)
+                       DOWN, FORWARD, LEFT, PIVOTS, BONES, Clip, bend_points, euler_track, matrices, neutral_clip)
 
 
 def assert_rotations(actual, expected, error=1e-5):
@@ -31,6 +32,33 @@ def test_neutral_and_parent_relative_transform():
     np.testing.assert_allclose(rotations[LEFT_ARM] @ DOWN, LEFT, atol=1e-8)
     np.testing.assert_allclose(origins[LEFT_ARM], PIVOTS[BODY] + parent.apply(PIVOTS[LEFT_ARM] - PIVOTS[BODY]))
     np.testing.assert_allclose(torso_frame(LEFT, DOWN, parent).as_matrix(), np.eye(3))
+
+
+def test_torso_lean_keeps_waist_on_pelvis_and_chest_attached_after_export(tmp_path):
+    times = np.linspace(0., .5, 11)
+    world = np.zeros((len(times), 33, 3))
+    world[:, [LH, RH]] = [[.16, 0, .03], [-.16, 0, -.03]]
+    world[:, [LS, RS]] = [[.32, -.49, -.08], [-.04, -.41, -.16]]
+    world[:, [LS, RS], 0] += np.linspace(0, .12, len(times))[:, None]
+    confidence = np.ones((len(times), 33))
+    track = PoseTrack(times, np.full((len(times), 33, 2), np.nan), world, confidence,
+                      np.tile(np.eye(3), (len(times), 1, 1)), np.zeros(len(times), bool), "CPU")
+    clip = retarget(track, 1., MotionSettings(root_motion=False, foot_lock=False, ground=False))
+    assert np.max(Rotation.from_quat(clip.rotations[:, TORSO]).magnitude()) > .15
+    target = tmp_path / "torso.emotecraft"
+    export(clip, target, tolerance=0)
+    decoded, _ = import_clip(target)
+
+    chest_bones = [HEAD, LEFT_ARM, RIGHT_ARM]
+    waist = PIVOTS[BODY] - PIVOTS[TORSO]
+    attachments = PIVOTS[chest_bones] - PIVOTS[TORSO]
+    for motion, tolerance in ((clip, 1e-9), (decoded, 1e-4)):
+        for time in times:
+            origins, transforms, bends = matrices(*motion.sample(time))
+            np.testing.assert_allclose(origins[TORSO] + transforms[TORSO] @ waist, origins[BODY], atol=tolerance)
+            joint_points = bend_points(attachments, TORSO, bends[TORSO])
+            np.testing.assert_allclose(origins[TORSO] + joint_points @ transforms[TORSO].T,
+                                       origins[chest_bones], atol=tolerance)
 
 
 def test_unwrap_full_turn_and_quaternion_sign():

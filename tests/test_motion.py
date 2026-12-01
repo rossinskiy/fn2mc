@@ -100,10 +100,21 @@ def test_arm_limits_prevent_an_instant_axial_flip():
     wrist = elbow - FORWARD
     dt = 1 / 30
     rotation, bend = solve_limb(np.zeros(3), elbow, wrist, rest, rest,
-                                1., 1., dt, .35, -1, np.deg2rad(150))
+                                1., 1., dt, .35, -1, np.deg2rad(150), previous_bend=-np.pi / 2)
     np.testing.assert_allclose(rotation.apply(DOWN), DOWN, atol=1e-8)
-    assert .5 < rotation.magnitude() <= 20 * dt + 1e-8
+    assert .5 < rotation.magnitude() <= 18 * dt + 1e-8
     assert bend == -np.pi / 2
+
+
+def test_arm_can_reverse_hinge_at_extension_without_spinning():
+    rest = Rotation.identity()
+    elbow = DOWN.copy()
+    wrist = elbow - FORWARD
+    rotation, bend = solve_limb(np.zeros(3), elbow, wrist, rest, rest,
+                                1., 1., 1 / 30, .35, -1, np.deg2rad(150))
+    np.testing.assert_allclose(rotation.as_rotvec(), 0, atol=1e-8)
+    assert bend == np.pi / 2
+    np.testing.assert_allclose(endpoint(rotation, bend, (1, 1)), wrist, atol=1e-8)
 
 
 def test_torso_rejects_an_isolated_reversal_and_preserves_a_real_turn():
@@ -239,6 +250,22 @@ def test_ground_correction_removes_body_drift_and_preserves_observed_airtime():
         lowest.append(max(soles))
     np.testing.assert_allclose(lowest, 24 - target, atol=1e-8)
     np.testing.assert_array_equal(p[:, BODY, 0], np.linspace(0, 2, count))
+
+
+def test_planted_foot_does_not_flip_knee_when_the_body_passes_over_it():
+    count = 15
+    q = np.tile([0., 0., 0., 1.], (count, len(BONES), 1))
+    positions = np.zeros((count, len(BONES), 3))
+    positions[:, BODY, 2] = np.linspace(0, 3.4, count)
+    bends = np.zeros((count, len(BONES)))
+    bends[:, RIGHT_LEG] = np.deg2rad(20)
+    contacts = np.zeros((count, 2), dtype=bool)
+    contacts[:, 1] = True
+    correct_feet(q, positions, bends, contacts, np.full(count, np.nan), np.zeros(count, bool),
+                 MotionSettings(ground=False), lambda: None)
+    orientations = Rotation.from_quat(q[:, RIGHT_LEG])
+    turns = (orientations[:-1].inv() * orientations[1:]).magnitude()
+    assert turns.max() < np.deg2rad(30)
 
 
 def test_unwrap_full_turn_and_quaternion_sign():
@@ -432,3 +459,33 @@ def test_official_preview_samples_between_game_ticks(tmp_path):
     rotations, _, bends, _ = decoded.sample(.025)
     assert_rotations(rotations[LEFT_ARM], Rotation.from_euler("z", 40, degrees=True).as_quat())
     assert bends[LEFT_ARM] == pytest.approx(-.6)
+
+
+def test_official_preview_preserves_the_pose_just_before_the_loop_boundary(tmp_path):
+    clip = neutral_clip()
+    clip.times[-1] = .1
+    arm = Rotation.from_euler("x", -65, degrees=True)
+    clip.rotations[:, LEFT_ARM] = arm.as_quat()
+    target = tmp_path / "held_arm.json"
+    export(clip, target, loop=True, tolerance=0)
+    decoded, _ = import_clip(target, subdivision=8)
+    assert_rotations(decoded.rotations[-1, LEFT_ARM], arm.as_quat())
+
+
+@pytest.mark.parametrize("extension", [".json", ".emotecraft"])
+def test_export_preserves_short_rotation_between_game_ticks(tmp_path, extension):
+    clip = neutral_clip()
+    clip.times[-1] = .05
+    clip.rotations[:, LEFT_ARM] = Rotation.from_euler(
+        "xyz", [[226, 65, 200], [142, 142, 119]], degrees=True).as_quat()
+    clip.positions[-1, BODY, 0] = 2.
+    clip.bends[-1, LEFT_ARM] = -1.2
+    target = tmp_path / ("short_arc" + extension)
+    export(clip, target, tolerance=0)
+    decoded, _ = import_clip(target, subdivision=32)
+    times = np.arange(33) / (20 * 32)
+    expected, positions, bends, _ = clip.resample(times)
+    actual, actual_positions, actual_bends, _ = decoded.resample(times)
+    assert_rotations(actual[:, LEFT_ARM], expected[:, LEFT_ARM], np.deg2rad(2.1))
+    np.testing.assert_allclose(actual_positions, positions, atol=1e-5)
+    np.testing.assert_allclose(actual_bends, bends, atol=1e-5)

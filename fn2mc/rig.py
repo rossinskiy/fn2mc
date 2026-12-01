@@ -26,21 +26,31 @@ def continuous_quaternions(quaternions):
     return result
 
 
-def euler_track(quaternions):
-    """Unwrap both equivalent XYZ branches, including passage through gimbal lock."""
+def xyz_angles(rotations):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        values = Rotation.from_quat(quaternions).as_euler("xyz")
+        return rotations.as_euler("xyz")
+
+
+def nearest_xyz(angles, reference):
+    """Choose equivalent XYZ angles near the given Euler coordinates."""
+    x, y, z = np.moveaxis(angles, -1, 0)
+    at_pole = abs(abs(y) - np.pi / 2) < 1e-7
+    # At the pole x and z share a degree of freedom.
+    shift = np.where(at_pole, (reference[..., 2] - z + np.pi) % (2 * np.pi) - np.pi, 0)
+    standard = np.stack([x + np.sign(y) * shift, y, z + shift], axis=-1)
+    alternate = np.stack([x + np.pi, np.pi - y, z + np.pi], axis=-1)
+    branches = np.stack([standard, alternate], axis=-2)
+    branches += 2 * np.pi * np.round((reference[..., None, :] - branches) / (2 * np.pi))
+    error = np.sum((branches - reference[..., None, :]) ** 2, axis=-1)
+    return np.where((error[..., 1] < error[..., 0])[..., None], branches[..., 1, :], branches[..., 0, :])
+
+
+def euler_track(quaternions):
+    """Unwrap both equivalent XYZ branches, including passage through gimbal lock."""
+    values = xyz_angles(Rotation.from_quat(quaternions))
     for index in range(1, len(values)):
-        x, y, z = values[index]
-        previous = values[index - 1]
-        branches = np.array([[x, y, z], [x + np.pi, np.pi - y, z + np.pi]])
-        if abs(abs(y) - np.pi / 2) < 1e-7:
-            # At the pole x and z share a degree of freedom.
-            delta = (previous[2] - z + np.pi) % (2 * np.pi) - np.pi
-            branches[0] = (x + np.sign(y) * delta, y, z + delta)
-        branches += 2 * np.pi * np.round((previous - branches) / (2 * np.pi))
-        values[index] = branches[np.argmin(np.linalg.norm(branches - previous, axis=1))]
+        values[index] = nearest_xyz(values[index], values[index - 1])
     return values
 
 

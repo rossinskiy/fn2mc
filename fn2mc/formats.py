@@ -10,7 +10,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from .bootstrap import JAVA_DIR
-from .rig import BODY, BONES, BEND_PIVOT, TPS, Clip, euler_track
+from .rig import BODY, BONES, BEND_PIVOT, TPS, Clip, euler_track, nearest_xyz, xyz_angles
 
 BODY_ROTATION_SIGNS = [-1, -1, 1]
 BODY_POSITION_SIGNS = [-1, 1, 1]
@@ -63,6 +63,38 @@ def reduce_keys(ticks, euler, rotations, positions, bends, scales, tolerance):
     return sorted(keep)
 
 
+def refine_rotation_keys(ticks, euler, sample_ticks, rotations, *channels):
+    """Insert sub-tick keys where PAL's Euler interpolation strays from the sampled motion."""
+    tolerance = np.deg2rad(2)
+    source = [Slerp(sample_ticks, Rotation.from_quat(rotations[:, bone])) for bone in range(len(BONES))]
+
+    def expected(times):
+        quaternions = np.stack([track(times).as_quat() for track in source], axis=1)
+        return Rotation.from_quat(quaternions.reshape(-1, 4))
+
+    for _ in range(5):
+        tick_span = np.diff(ticks)
+        euler_span = np.diff(euler, axis=0)
+        split = np.zeros(len(ticks) - 1, dtype=bool)
+        for fraction in (.25, .5, .75):
+            linear = euler[:-1] + fraction * euler_span
+            actual = Rotation.from_euler("xyz", linear.reshape(-1, 3))
+            reference = expected(ticks[:-1] + fraction * tick_span)
+            error = (actual.inv() * reference).magnitude().reshape(-1, len(BONES))
+            split |= (error > tolerance).any(axis=1)
+        indices = np.flatnonzero(split)
+        if not len(indices):
+            break
+        middle_ticks = ticks[indices] + tick_span[indices] / 2
+        angles = xyz_angles(expected(middle_ticks)).reshape(-1, len(BONES), 3)
+        middle = nearest_xyz(angles, (euler[indices] + euler[indices + 1]) / 2)
+        euler = np.insert(euler, indices + 1, middle, axis=0)
+        ticks = np.insert(ticks, indices + 1, middle_ticks)
+        channels = tuple(np.insert(data, indices + 1, (data[indices] + data[indices + 1]) / 2, axis=0)
+                         for data in channels)
+    return ticks, euler, *channels
+
+
 def animation_json(clip, name, *, step=1, tolerance=.5, speed=1., loop=False, blend=0.):
     if not 0.05 <= speed <= 8 or not 1 <= step <= 20 or not 0 <= blend <= 2 or not 0 <= tolerance <= 45:
         raise ValueError("Invalid export speed, sampling, transition or tolerance.")
@@ -88,13 +120,17 @@ def animation_json(clip, name, *, step=1, tolerance=.5, speed=1., loop=False, bl
         ticks = np.r_[ticks, end + add]
         end += transition_ticks
     euler = np.stack([euler_track(rotations[:, bone]) for bone in range(len(BONES))], axis=1)
-    retained = reduce_keys(ticks, euler, rotations, positions, bends, scales, np.deg2rad(tolerance)) if tolerance else range(len(ticks))
+    retained = reduce_keys(ticks, euler, rotations, positions, bends, scales, np.deg2rad(tolerance)) if tolerance else slice(None)
+    ticks, euler, positions, bends, scales = refine_rotation_keys(
+        ticks[retained].astype(float), euler[retained], ticks, rotations,
+        positions[retained], bends[retained], scales[retained])
     begin_tick = 0 if loop else transition_ticks
     moves = []
     angular = ("pitch", "yaw", "roll")
     coords = ("x", "y", "z")
-    for index in retained:
-        move = {"tick": int(ticks[index]) + begin_tick, "easing": "linear"}
+    for index, time in enumerate(ticks):
+        tick = float(time + begin_tick)
+        move = {"tick": int(tick) if tick.is_integer() else tick, "easing": "linear"}
         for bone, name_key in enumerate(BONES):
             # The v3 JSON loader and the body render hook apply opposite signs.
             location = positions[index, bone] / 16 if bone == BODY else positions[index, bone] + LEGACY_POSITIONS.get(name_key, 0)

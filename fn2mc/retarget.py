@@ -126,13 +126,13 @@ def two_bone_ik(start, target, pole, first, second):
 
 
 def solve_limb(start, joint, end, previous, rest, upper_confidence, confidence,
-               dt, smoothing, sign, limit, constraints=True):
+               dt, smoothing, sign, limit, constraints=True, previous_bend=0.):
     upper = unit(joint - start, previous.apply(DOWN))
     lower = unit(end - joint, upper)
     visible = np.clip((upper_confidence - .25) / .65, 0., 1.)
-    arm_limits = sign < 0 and constraints
+    arm = sign < 0
     aimed = smooth_rotation(previous, transport(previous, upper), smoothing * (1 - .55 * visible),
-                            upper_confidence, dt, 28. if arm_limits else np.inf)
+                            upper_confidence, dt, (25. if arm else 22.) if constraints else np.inf)
     direction = aimed.apply(DOWN)
     bend = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))
     # A bent limb exposes its hinge plane. Follow that plane quickly while
@@ -143,11 +143,20 @@ def solve_limb(start, joint, end, previous, rest, upper_confidence, confidence,
     reference = rotate_toward(aimed, relaxed, min(.12, dt * 3) * (1 - plane * reliable))
     observed = transport(limb_frame(upper, sign * lower, aimed), direction)
     twist = (reference.inv() * observed).as_rotvec()[1]
+    if arm:
+        # Near extension the same forearm direction can be reached with a
+        # reversed hinge sign and a half turn less roll. Keep the chosen
+        # sign through a deep bend to avoid sweeping through a straight arm.
+        alternate = (twist + 2 * np.pi) % (2 * np.pi) - np.pi
+        if previous_bend > 0:
+            sign, twist, alternate = 1, alternate, twist
+        if abs(previous_bend) < .48 and reliable > .35 and abs(alternate) + .6 < abs(twist):
+            sign, twist = -sign, alternate
     step = twist * (1 - np.exp(-dt * (32 + 42 * reliable))) * plane * reliable
-    if arm_limits:
-        # Foreshortening can make the estimated elbow plane flip by almost
-        # half a turn in one frame. Keep axial roll within a playable rate.
-        step = np.clip(step, -20 * dt, 20 * dt)
+    if constraints:
+        deep_knee_bend = np.clip((np.sin(bend) - .65) / .35, 0., 1.)
+        twist_speed = 10 + 8 * plane if arm else 12 + 78 * deep_knee_bend**2
+        step = np.clip(step, -twist_speed * dt, twist_speed * dt)
     return reference * Rotation.from_rotvec(DOWN * step), sign * min(bend, limit)
 
 
@@ -311,7 +320,7 @@ def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None
             # wrist to the Minecraft arm's 4:6 ratio would move the elbow.
             orientation, bend = solve_limb(start, joint, end, prior, rest, upper_score, score, dt,
                                            settings.rotation_smoothing, -1 if arm else 1, limit,
-                                           settings.constraints and continuous)
+                                           settings.constraints and continuous, last_bend[bone])
             if arm and not settings.elbows or not arm and not settings.knees:
                 orientation = limb_frame(points[c] - points[a], orientation.apply(BACK), prior)
                 rate_limit = (16. if arm else 10.) if settings.constraints else np.inf
@@ -415,11 +424,27 @@ def correct_feet(quaternions, positions, bends, contacts, clearance, cuts, setti
                 anchors[side] = None
                 continue
             target = feet[side] + .82 * blend[index, side] * (anchors[side] - feet[side])
-            pole = hip[side] + rotation[side].apply(DOWN * lengths[0])
+            pole_offset = rotation[side].apply(DOWN * lengths[0])
+            if settings.constraints:
+                # When a planted foot crosses the thigh's axis, its new
+                # target can put the knee pole on the other side of the leg.
+                # Keep the pole in front of the knee's existing hinge.
+                reach = unit(target - hip[side], DOWN)
+                forward = rotation[side].apply(FORWARD)
+                in_plane = forward - reach * np.dot(forward, reach)
+                pole_offset += in_plane * max(0., .25 - np.dot(pole_offset, in_plane))
+            pole = hip[side] + pole_offset
             knee, ankle = two_bone_ik(hip[side], target, pole, *lengths)
             upper, lower = unit(knee - hip[side], DOWN), unit(ankle - knee, DOWN)
             angle = np.arccos(np.clip(np.dot(upper, lower), -1., 1.))
-            direction = limb_frame(upper, lower if angle > .07 else rotation[side].apply(BACK), rotation[side])
+            aimed = transport(rotation[side], upper)
+            measured = limb_frame(upper, lower, aimed)
+            certainty = np.clip((np.sin(angle) - .12) / .4, 0., 1.)
+            if settings.constraints:
+                twist = (aimed.inv() * measured).as_rotvec()[1]
+                direction = aimed * Rotation.from_rotvec(DOWN * np.clip(twist * certainty, -.35, .35))
+            else:
+                direction = measured
             quaternions[index, bone] = (root.inv() * direction).as_quat()
             bends[index, bone] = min(angle, np.deg2rad(138)) if settings.constraints else angle
             if observed:

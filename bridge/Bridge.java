@@ -43,11 +43,16 @@ public class Bridge {
         controller.triggerAnimation(RawAnimation.begin().then(animation, Animation.LoopType.PLAY_ONCE));
         try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(target)))) {
             output.writeInt(count);
+            var tickData = new AnimationData(0, 0, false);
+            int wholeTick = 0;
             for (int index = 0; index < count; index++) {
                 // The last loop boundary belongs to the next cycle. Take its left limit.
                 float tick = Math.min(index / (float) subdivision, Math.max(0, Math.nextDown(length)));
-                var data = new AnimationData(0, tick % 1, false);
-                controller.setupAnim(data);
+                while (wholeTick < (int) tick) {
+                    controller.tick(tickData);
+                    wholeTick++;
+                }
+                controller.setupAnim(new AnimationData(0, tick - wholeTick, false));
                 for (String name : BONES) {
                     PlayerAnimBone bone = controller.get3DTransform(name);
                     output.writeFloat(bone.rotation.x);
@@ -60,9 +65,6 @@ public class Bridge {
                     output.writeFloat(bone.scale.y);
                     output.writeFloat(bone.scale.z);
                     output.writeFloat(bone.bend);
-                }
-                if ((index + 1) % subdivision == 0) {
-                    controller.tick(data);
                 }
             }
         }

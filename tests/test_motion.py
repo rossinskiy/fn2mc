@@ -9,7 +9,7 @@ from fn2mc.capture import PoseTrack, Detection, CameraTracker, SubjectTracker, C
 from fn2mc.capture import LS, RS, LH, RH, LE, LW, LK, LA, LHEEL, RHEEL, LTOE, RTOE
 from fn2mc.editor import TimelineEditor
 from fn2mc.formats import animation_json, bridge, export, import_clip
-from fn2mc.reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks
+from fn2mc.reconstruct import align_image_plane, estimate_roots, reconstruct_landmarks, repair_arm_landmarks
 from fn2mc.retarget import (MotionSettings, correct_feet, endpoint, foot_bottom, limb_frame,
                             observed_foot_clearance, retarget, solve_limb, stabilize_lateral_axis,
                             torso_frame, two_bone_ik)
@@ -155,6 +155,75 @@ def test_retarget_keeps_the_elbow_pose_with_different_arm_proportions():
     arm = Rotation.from_matrix(transforms[LEFT_ARM])
     np.testing.assert_allclose(arm.apply(DOWN), DOWN, atol=.01)
     np.testing.assert_allclose((arm * Rotation.from_rotvec(LEFT * bend[LEFT_ARM])).apply(DOWN), LEFT, atol=.01)
+
+
+def test_short_arm_tracking_failure_does_not_move_the_exported_wrist(tmp_path):
+    times = np.arange(15) / 30
+    points = np.zeros((len(times), 33, 3))
+    points[:, [LH, RH, LS, RS]] = [[.16, 0, 0], [-.16, 0, 0], [.22, -.4, 0], [-.22, -.4, 0]]
+    points[:, LE] = points[:, LS] + [.1, .2, -.1]
+    points[:, LW] = points[:, LE] + [0, -.11, -.18]
+    image = points[:, :, :2] / 2 + [.5, .5]
+    clean = PoseTrack(times, image, points, np.ones((len(times), 33)),
+                      np.tile(np.eye(3), (len(times), 1, 1)), np.zeros(len(times), bool), "CPU")
+    faulty_world, faulty_image = points.copy(), image.copy()
+    faulty_world[5:9, LE] = points[5:9, LS] + [.1, .2, .1]
+    faulty_world[5:9, LW] = faulty_world[5:9, LE] + [0, .03, .03]
+    # The third frame has normal segment lengths but still points the wrong way.
+    faulty_world[7, LW] = faulty_world[7, LE] + [0, -.11, .18]
+    faulty_image[5:9, [LE, LW]] = faulty_world[5:9, [LE, LW], :2] / 2 + [.5, .5]
+    faulty = PoseTrack(times, faulty_image, faulty_world, clean.confidence, clean.camera, clean.cuts, "CPU")
+    motion = MotionSettings(root_motion=False, ground=False, foot_lock=False)
+    expected = retarget(clean, 1., motion)
+    repaired = retarget(faulty, 1., motion)
+    target = tmp_path / "wrist.emotecraft"
+    export(repaired, target, tolerance=0)
+    decoded, meta = import_clip(target, subdivision=8)
+    playback_times = decoded.times[decoded.times <= meta["endTick"] / 20]
+
+    def wrist(clip, time):
+        origins, transforms, bends = matrices(*clip.sample(time))
+        offset = endpoint(Rotation.from_matrix(transforms[LEFT_ARM]), bends[LEFT_ARM], (4, 6))
+        return origins[LEFT_ARM] + offset
+
+    for time in playback_times:
+        np.testing.assert_allclose(wrist(decoded, time), wrist(expected, time), atol=.04)
+
+
+def test_depth_only_arm_repair_keeps_screen_motion_and_respects_scene_cuts():
+    times = np.array([0., .031, .07, .107, .14, .18, .214, .25, .29])
+    points = np.zeros((len(times), 33, 3))
+    points[:, LS] = [.22, -.4, 0.]
+    points[:, LE] = points[:, LS] + [.1, .20, -.1]
+    points[:, LW] = points[:, LE] + [0., -.08, -.2]
+    points[:, LW, 0] += .15 * times
+    image = points[:, :, :2] / 2 + .5
+    points[3:5, [LE, LW], 2] *= -1
+    cuts = np.zeros(len(times), bool)
+    track = PoseTrack(times, image, points, np.ones((len(times), 33)),
+                      np.tile(np.eye(3), (len(times), 1, 1)), cuts, "CPU")
+    repaired = repair_arm_landmarks(track, 1.)
+    np.testing.assert_array_equal(repaired.image, image)
+    expected_depth = np.broadcast_to(points[0, [LE, LW], 2], (len(times), 2))
+    np.testing.assert_allclose(repaired.world[:, [LE, LW], 2], expected_depth)
+    cuts[4] = True
+    np.testing.assert_array_equal(repair_arm_landmarks(track, 1.).world, points)
+
+
+def test_real_fast_arm_swing_survives_tracking_repair():
+    times = np.arange(19) / 60
+    points = np.zeros((len(times), 33, 3))
+    points[:, LS] = [.22, -.4, 0.]
+    swing = Rotation.from_euler("xz", np.column_stack([.45 * np.sin(np.pi * times / times[-1]),
+                                                      1.5 * np.sin(np.pi * times / times[-1])]))
+    points[:, LE] = points[:, LS] + swing.apply([.05, .21, -.09])
+    points[:, LW] = points[:, LE] + swing.apply([.02, -.05, -.2])
+    image = points[:, :, :2] / 2 + .5
+    track = PoseTrack(times, image, points, np.ones((len(times), 33)),
+                      np.tile(np.eye(3), (len(times), 1, 1)), np.zeros(len(times), bool), "CPU")
+    repaired = repair_arm_landmarks(track, 1.)
+    np.testing.assert_array_equal(repaired.world, points)
+    np.testing.assert_array_equal(repaired.image, image)
 
 
 def test_leg_outside_frame_does_not_follow_hallucinated_knee():

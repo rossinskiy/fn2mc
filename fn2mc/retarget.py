@@ -8,7 +8,8 @@ from scipy.spatial.transform import Rotation
 from .capture import (LEFT_EAR, RIGHT_EAR, LEFT_EYE, RIGHT_EYE, NOSE,
                       LA, RA, LH, RH, LK, RK, LS, RS, LE, RE, LW, RW,
                       LHEEL, RHEEL, LTOE, RTOE)
-from .reconstruct import MAX_INTERPOLATION_GAP, align_image_plane, estimate_roots, reconstruct_landmarks, unit
+from .reconstruct import (MAX_INTERPOLATION_GAP, align_image_plane, estimate_roots,
+                          reconstruct_landmarks, repair_arm_landmarks, unit)
 from .rig import (BONES, BODY, TORSO, HEAD, LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG,
                   PIVOTS, BEND_PIVOT, DOWN, LEFT, FORWARD, NEUTRAL, Clip)
 
@@ -226,6 +227,8 @@ def observed_foot_clearance(track, aspect, stabilize):
 
 
 def retarget(track, aspect, settings=MotionSettings(), check_cancel=lambda: None):
+    if settings.constraints:
+        track = repair_arm_landmarks(track, aspect)
     world, conf, warnings = reconstruct_landmarks(track, settings.position_smoothing)
     count = len(world)
     times = track.times - track.times[0]
